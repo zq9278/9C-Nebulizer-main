@@ -38,6 +38,12 @@ int main(void)
     ring_frame_parser_feed(&parser, oversize, sizeof(oversize));
     ring_frame_parser_feed(&parser, encoded, length);
     assert(received == 3);
-    puts("test_stream_parser: PASS (fragmentation, noise, CRC, oversize recovery)");
+    /* Valid frame immediately following a false AA 55 preamble inside garbage must resync! */
+    uint8_t embedded[3 + FRAME_CODEC_MAX_FRAME];
+    embedded[0] = 0xaa; embedded[1] = 0x55; embedded[2] = 0x00;
+    memcpy(embedded + 3, encoded, length);
+    ring_frame_parser_feed(&parser, embedded, 3 + length);
+    assert(received == 4);
+    puts("test_stream_parser: PASS (fragmentation, noise, CRC, oversize, embedded resync)");
     return 0;
 }

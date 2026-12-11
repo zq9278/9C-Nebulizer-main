@@ -1,6 +1,12 @@
 import { useState } from "react";
 import { Download, Upload, RefreshCw, Check } from "lucide-react";
-import { api, useWorkbench, canControl, log } from "../../core/store";
+import {
+  api,
+  useWorkbenchSelector,
+  shallowEqual,
+  canControl,
+  log,
+} from "../../core/store";
 import {
   Panel,
   Field,
@@ -11,8 +17,16 @@ import {
 import { pidGroups } from "../../projects/nebulizer";
 import { useParameters } from "./model";
 export function Parameters() {
-  const s = useWorkbench(),
-    m = useParameters();
+  const s = useWorkbenchSelector(
+    (state) => ({
+      connected: state.connected,
+      fresh: state.fresh,
+      commandBusy: state.commandBusy,
+      control: !!state.snapshot?.control,
+    }),
+    shallowEqual,
+  );
+  const m = useParameters();
   const [error, setError] = useState("");
   async function act(fn: () => Promise<unknown>) {
     setError("");
@@ -28,6 +42,13 @@ export function Parameters() {
       await m.importParams(JSON.parse(await api.readFile(path)));
       log("参数导入编辑区，尚未发送到设备");
     }
+  }
+  async function exportFile() {
+    const saved = await api.saveFile(
+      "nebulizer_params.json",
+      JSON.stringify(m.params, null, 2),
+    );
+    if (saved) log("已导出参数 JSON：" + saved);
   }
   const disabled = s.commandBusy,
     controlled = canControl(s);
@@ -49,16 +70,7 @@ export function Parameters() {
               <Upload size={14} />
               导入 JSON
             </button>
-            <button
-              onClick={() =>
-                act(() =>
-                  api.saveFile(
-                    "nebulizer_params.json",
-                    JSON.stringify(m.params, null, 2),
-                  ),
-                )
-              }
-            >
+            <button onClick={() => act(exportFile)}>
               <Download size={14} />
               导出 JSON
             </button>
@@ -112,7 +124,7 @@ export function Parameters() {
                 value={m.params.duration_min}
                 min={1}
                 max={60}
-                onChange={(v) => m.edit("duration_min", v)}
+                onChange={(v) => m.edit("duration_min", Math.round(v))}
               />
             </Field>
             {(["air_level", "mist_level"] as const).map((k) => (
@@ -141,7 +153,7 @@ export function Parameters() {
               checked={m.params.keep_warm_enabled}
               onChange={(e) => m.edit("keep_warm_enabled", e.target.checked)}
             />
-            持续保温 · PA5 65°C
+            持续保温 · PA5 锅壁（加热源）65°C
           </label>
           <footer className="form-footer">
             <button
@@ -167,7 +179,7 @@ export function Parameters() {
             description={g.hint}
             actions={
               <Badge tone={m.dirty.includes(g.id) ? "amber" : "neutral"}>
-                {m.dirty.includes(g.id) ? "已修改" : g.id.toUpperCase()}
+                {m.dirty.includes(g.id) ? "已修改" : g.badge}
               </Badge>
             }
           >
@@ -175,14 +187,16 @@ export function Parameters() {
               {["kp", "ki", "kd", "i_limit_permille"].map((key, i) => (
                 <Field
                   key={key}
-                  label={i === 3 ? "积分限幅 / ‰" : key.toUpperCase()}
+                  label={i === 3 ? `积分限幅 / ${g.limitUnit}` : key.toUpperCase()}
                 >
                   <NumberInput
                     disabled={disabled}
                     value={Number(m.params[g.prefix + key])}
                     max={g.max[i]}
                     step={i < 3 ? 0.001 : 1}
-                    onChange={(v) => m.edit(g.prefix + key, v, g.id)}
+                    onChange={(v) =>
+                      m.edit(g.prefix + key, i === 3 ? Math.round(v) : v, g.id)
+                    }
                   />
                 </Field>
               ))}

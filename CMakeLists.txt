@@ -8,10 +8,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_C_COMPILER MATCHES "arm-none-eabi")
   message(FATAL_ERROR "Use cmake --preset debug or release (STM32 Arm GCC toolchain)")
 endif()
-set(FREERTOS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/FreeRTOS)
 set(HAL ${CMAKE_CURRENT_SOURCE_DIR}/third_party/STM32G0_HAL)
 set(DEVICE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/STM32G0)
-if(NOT EXISTS "${FREERTOS}/tasks.c")
+if(NOT EXISTS "${HAL}/Src/stm32g0xx_hal.c")
   message(FATAL_ERROR "Missing dependencies: run python tools/vendor_dependencies.py")
 endif()
 add_library(mcu_options INTERFACE)
@@ -22,14 +21,8 @@ target_compile_options(mcu_options INTERFACE -mcpu=cortex-m0plus -mthumb -mfloat
 target_compile_definitions(mcu_options INTERFACE STM32G070xx USE_HAL_DRIVER)
 target_include_directories(mcu_options INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(mcu_options SYSTEM INTERFACE
-  ${FREERTOS}/include ${FREERTOS}/portable/GCC/ARM_CM0
   ${HAL}/Inc ${DEVICE}/Include
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/CMSIS/CMSIS/Core/Include)
-add_library(freertos STATIC ${FREERTOS}/tasks.c ${FREERTOS}/queue.c ${FREERTOS}/list.c
-  ${FREERTOS}/portable/GCC/ARM_CM0/port.c
-  ${FREERTOS}/portable/GCC/ARM_CM0/portasm.c)
-target_link_libraries(freertos PUBLIC mcu_options)
-target_compile_definitions(freertos PRIVATE SysTick_Handler=xPortSysTickHandler)
 set(HAL_MODULES hal hal_cortex hal_rcc hal_rcc_ex hal_pwr hal_pwr_ex hal_flash
   hal_flash_ex hal_gpio hal_dma hal_dma_ex hal_adc hal_adc_ex hal_i2c hal_i2c_ex
   hal_tim hal_tim_ex hal_uart hal_uart_ex)
@@ -65,8 +58,6 @@ add_executable(nebulizer
   services/mist/mist_service.c
   services/mist/mist_board_client.c
   services/sensors/sensor_service.c
-  services/sensors/sensor_snapshot.c
-  services/sensors/gx1832_service.c
   services/heat/heat_control.c
   services/heat/triac_control.c
   services/fan/fan_control.c
@@ -87,7 +78,7 @@ add_executable(nebulizer
 set_target_properties(nebulizer PROPERTIES SUFFIX ".elf")
 target_include_directories(nebulizer PRIVATE include . src drivers_app services protocols)
 target_compile_options(nebulizer PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter -fstack-usage)
-target_link_libraries(nebulizer PRIVATE freertos stm32_hal m)
+target_link_libraries(nebulizer PRIVATE stm32_hal m)
 target_link_options(nebulizer PRIVATE -mcpu=cortex-m0plus -mthumb -mfloat-abi=soft
   -T${CMAKE_CURRENT_SOURCE_DIR}/cmake/stm32g070cb.ld
   -nostartfiles --specs=nano.specs --specs=nosys.specs

@@ -1,5 +1,9 @@
 # 9C Nebulizer — FreeRTOS / STM32 GCC
 
+Mender 发布与新产品交接：[上位机/下位机分别打包的流程、必填信息和 AI 执行入口](docs/Mender产品打包与发布交接.md)。
+
+设备端 HTTPS 验证采用用户 2026-10-26 指定的 [新设备配置策略](docs/MenderDevicePolicy.md)：`SkipVerify=true`，升级包签名验证独立保留。
+
 STM32G070CBT6 固件：原生 FreeRTOS 多任务、STM32 HAL、CMSIS，64 MHz。
 保留现有治疗状态机、预热/保温、上位机协议、雾化板协议和 EEPROM 参数格式。
 
@@ -20,7 +24,7 @@ python -m pyocd pack install stm32g070cbtx
 Windows 免安装包位于 `tools/workbench/release/Nebulizer-Workbench-1.0.0-x64.exe`，
 内置无 Qt 硬件后台及芯片算法包。J-Link 仍需要 SEGGER 驱动/DLL。
 构建、测试、打包与新项目模块复用见 [Electron 上位机说明](tools/workbench/README.md)。
-原 PyQt 界面保留为 `tools/run_pyqt_debug_host.ps1`，不再是默认启动入口。
+旧 PyQt 界面已移除，SWD 协议和传输模块保留在 `tools/device_io/`。
 
 ## 编译
 
@@ -38,6 +42,16 @@ cmake --build --preset release
 如果 GCC 不在 PATH，设置 `STM32_GCC_PATH` 为其 bin 目录。
 产物在 `build/debug/` 或 `build/release/`：nebulizer.elf、.hex、.bin 和 .map。
 
+## 一键工厂交付与 Mender 发布
+
+```powershell
+.\tools\package_factory.ps1
+.\tools\publish_stm32.ps1 -Version V0.0.4.20261016
+# 加 -Upload 上传 Releases，不创建安装任务；版本须高于服务器现有版本。
+```
+
+完整参数、依赖和产物见 [工具说明](tools/README.md)。
+
 ## 完整固件构建、校验与打包（包含 Boot）
 
 以下命令均在项目根目录执行，使用 Windows PowerShell。每一步成功后再执行下一步；
@@ -54,7 +68,7 @@ cmake --build --preset release
 测试脚本会自动查找 PATH 中的编译器或 Windows 上 CLion 自带的 MinGW。
 
 ```powershell
-python -m pip install -r tools/nebulizer_debug/requirements.txt
+python -m pip install -r tools/workbench/backend/requirements.txt
 ```
 
 如果需要指定本机测试编译器，使用
@@ -143,7 +157,7 @@ ZIP 是交付归档；上位机选择 ZIP 内的 `.nfu`，烧录器选择 `nebul
 进入“工厂烧录”，选择完整工厂镜像，确认实际输出已停止后执行。
 DAPLink 首次烧录先运行 `python -m pyocd pack install stm32g070cbtx` 安装芯片算法。
 模块读回校验完整 128 KiB，默认不复位运行；可在窗口勾选校验后复位。
-具体操作见 [工厂烧录模块说明](tools/nebulizer_debug/README.md)。
+具体操作见 [工厂烧录模块说明](tools/workbench/README.md)。
 旧单体固件没有本 Boot，不能直接使用 `.nfu` 迁移，也不能只烧录独立 App。
 使用 STM32CubeProgrammer + ST-Link 时，例如：
 
@@ -159,7 +173,6 @@ STM32_Programmer_CLI -c port=SWD -w build/upgrade-release/nebulizer_factory.hex 
 ```
 
 进入“串口升级”，选择对应 COM 口和 `nebulizer.nfu`。
-原串口上位机中的 **Firmware Update** 也可使用同一升级窗口。
 升级时关闭其他串口程序，避免串口屏同时向同一总线发帧。
 也可以使用命令行，将 COM5 换成实际端口：
 
@@ -190,12 +203,12 @@ STM32_Programmer_CLI -c port=SWD -w build/release/nebulizer.hex -v -rst
 
 ## 项目导航
 
-- [J-Link + ELF 调试上位机](tools/nebulizer_debug/README.md)：独立 SWD 通道，保留原串口屏协议；启动 `tools/run_debug_host.ps1`。
+- [J-Link + ELF 调试上位机](tools/workbench/README.md)：独立 SWD 通道，保留原串口屏协议；启动 `tools/run_debug_host.ps1`。
 
 - [任务、引脚、中断与板上验证](docs/FreeRTOS.md)
 - [CLion 配置](docs/CLion.md)
 - [上位机协议](docs/HostProtocolReference.md)
-- [Python/PyQt6 上位机](tools/nebulizer_host_pyqt/README.md)
+- [工具目录与固件发布](tools/README.md)
 - `include/FreeRTOSConfig.h`：内核配置，静态内存分配。
 - `include/nebulizer/app_config.h`：业务配置、任务栈和队列大小。
 - `src/platform/`：时钟、HAL 外设、板级引脚、日志和异常处理。

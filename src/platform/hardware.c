@@ -160,6 +160,38 @@ void board_emergency_off(void)
     GPIOA->MODER = (GPIOA->MODER & ~(3U << 12)) | (1U << 12);
 }
 
+void board_watchdog_init(uint32_t timeout_ms)
+{
+    /* Freeze IWDG during SWD debug halt so breakpoints do not trigger spurious resets. */
+    __HAL_RCC_DBGMCU_CLK_ENABLE();
+    __HAL_DBGMCU_FREEZE_IWDG();
+
+    if (timeout_ms < 100U) {
+        timeout_ms = 100U;
+    } else if (timeout_ms > 4095U) {
+        timeout_ms = 4095U;
+    }
+
+    /* LSI (~32 kHz) / 32 -> ~1 kHz (1 ms per tick). Enabling IWDG forces LSI on in hardware. */
+    IWDG->KR = 0x0000CCCCU;
+    IWDG->KR = 0x00005555U;
+    IWDG->PR = IWDG_PR_PR_1 | IWDG_PR_PR_0; /* /32 */
+    IWDG->RLR = timeout_ms - 1U;
+
+    uint32_t start = runtime_now_ms();
+    while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U) {
+        if ((uint32_t)(runtime_now_ms() - start) >= 50U) {
+            break;
+        }
+    }
+    IWDG->KR = 0x0000AAAAU;
+}
+
+void board_watchdog_feed(void)
+{
+    IWDG->KR = 0x0000AAAAU;
+}
+
 static int uart_init(UART_HandleTypeDef *uart, USART_TypeDef *instance)
 {
     uart->Instance = instance;

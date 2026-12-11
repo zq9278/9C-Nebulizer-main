@@ -1,26 +1,53 @@
 #include "app_events.h"
 
+#include <errno.h>
+
 #include <nebulizer/app_config.h>
 
-
-static StaticQueue_t app_event_msgq_control;
-static uint8_t app_event_msgq_storage[APP_EVENT_QUEUE_LEN * sizeof(app_event_t)];
-static QueueHandle_t app_event_msgq;
-
-/* 非阻塞提交事件。若队列已满，则调用者会收到错误码。 */
-int app_event_submit(const app_event_t *evt)
-{
-	return (xQueueSend(app_event_msgq, evt, 0) == pdPASS ? 0 : -EAGAIN);
-}
-
-/* 按调用者指定的超时等待下一条事件。 */
-int app_event_wait(app_event_t *evt, TickType_t timeout)
-{
-	return (xQueueReceive(app_event_msgq, evt, timeout) == pdPASS ? 0 : -EAGAIN);
-}
+static app_event_t app_event_ring[APP_EVENT_QUEUE_LEN];
+static size_t app_event_head;
+static size_t app_event_tail;
+static size_t app_event_count;
 
 void app_events_init(void)
 {
-	app_event_msgq = xQueueCreateStatic(APP_EVENT_QUEUE_LEN, sizeof(app_event_t), app_event_msgq_storage, &app_event_msgq_control);
-	configASSERT(app_event_msgq != NULL);
+	app_event_head = 0U;
+	app_event_tail = 0U;
+	app_event_count = 0U;
+}
+
+int app_event_submit(const app_event_t *evt)
+{
+	if (evt == NULL) {
+		return -EINVAL;
+	}
+	if (app_event_count >= APP_EVENT_QUEUE_LEN) {
+		return -EAGAIN;
+	}
+
+	app_event_ring[app_event_head] = *evt;
+	if (++app_event_head >= APP_EVENT_QUEUE_LEN) {
+		app_event_head = 0U;
+	}
+	app_event_count++;
+	return 0;
+}
+
+int app_event_poll(app_event_t *evt)
+{
+	if ((evt == NULL) || (app_event_count == 0U)) {
+		return -EAGAIN;
+	}
+
+	*evt = app_event_ring[app_event_tail];
+	if (++app_event_tail >= APP_EVENT_QUEUE_LEN) {
+		app_event_tail = 0U;
+	}
+	app_event_count--;
+	return 0;
+}
+
+size_t app_event_pending_count(void)
+{
+	return app_event_count;
 }

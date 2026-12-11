@@ -1,17 +1,16 @@
 #ifndef SRC_APP_APP_TASKS_H_
 #define SRC_APP_APP_TASKS_H_
 
+#include <stdbool.h>
+
 /*
- * 创建应用运行期所需线程。初始化完成后由 main() 调用。
- *
- * 当前会创建的线程主要包括：
- * 1. AppTask：统一处理事件和状态迁移
- * 2. HostCommTask：负责上位机收发调度
- * 3. MistCommTask：负责雾化板通信处理
- * 4. ControlSupervisorTask：负责周期采样、控制、安全和遥测
- *
- * 这样 main() 保持很薄，只负责启动，不直接承载业务循环。
+ * 裸机应用运行期入口：
+ * - app_runtime_start(): 进入开机自检并初始化周期调度时间戳
+ * - app_loop_step(): 执行一轮非阻塞主循环（通信 -> 状态裁决 -> 采样 -> 安全 -> 控制 -> 遥测 -> 存储/日志）
+ * - app_loop_has_immediate_work(): 是否存在待立刻处理的接收/事件/日志工作，否则主循环可 WFI 休眠
  */
-int app_tasks_start(void);
+void app_runtime_start(void);
+void app_loop_step(void);
+bool app_loop_has_immediate_work(void);
 
 #endif /* SRC_APP_APP_TASKS_H_ */

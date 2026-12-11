@@ -1,27 +1,50 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Search, Download, Trash2 } from "lucide-react";
-import { api, useWorkbench, clearLogs } from "../../core/store";
+import {
+  api,
+  useWorkbenchSelector,
+  shallowEqual,
+  clearLogs,
+  log,
+} from "../../core/store";
 import { Panel, Badge, Empty, errorMessage } from "../../components/ui";
 import { csvCell } from "@workbench/core";
+const levelLabel: Record<string, string> = {
+  error: "错误",
+  event: "事件",
+  info: "信息",
+};
 export function Logs() {
-  const s = useWorkbench(),
-    [filter, setFilter] = useState(""),
+  const { logs, events } = useWorkbenchSelector(
+    (s) => ({ logs: s.logs, events: s.events }),
+    shallowEqual,
+  );
+  const [filter, setFilter] = useState(""),
     [kind, setKind] = useState("all"),
     [error, setError] = useState("");
-  const rows = (kind === "event" ? s.events : s.logs).filter(
-    (x) =>
-      (kind === "all" || kind === "event" || x.level === kind) &&
-      x.message.toLowerCase().includes(filter.toLowerCase()),
-  );
+  const rows = useMemo(() => {
+    const query = filter.trim().toLowerCase();
+    const source = kind === "event" ? events : logs;
+    const filtered = source.filter(
+      (x) =>
+        (kind === "all" || kind === "event" || x.level === kind) &&
+        (!query || x.message.toLowerCase().includes(query)),
+    );
+    return kind === "event"
+      ? filtered.slice(0, 2000)
+      : filtered.slice(-2000).reverse();
+  }, [logs, events, kind, filter]);
   async function exportLogs() {
+    setError("");
     try {
-      await api.saveFile(
+      const saved = await api.saveFile(
         "workbench_logs.csv",
         "\uFEFFtime,level,message\r\n" +
-          s.logs
+          logs
             .map((r) => [r.time, r.level, r.message].map(csvCell).join(","))
             .join("\r\n"),
       );
+      if (saved) log("已导出日志 CSV：" + saved);
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -32,7 +55,7 @@ export function Logs() {
       description="设备反馈、操作应答与安装过程"
       actions={
         <>
-          <Badge>{s.logs.length.toLocaleString()} 条</Badge>
+          <Badge>{logs.length.toLocaleString()} 条</Badge>
           <button onClick={exportLogs}>
             <Download size={14} />
             导出 CSV
@@ -73,30 +96,27 @@ export function Logs() {
             <span>级别</span>
             <span>内容</span>
           </div>
-          {rows
-            .slice(-2000)
-            .reverse()
-            .map((r, i) => (
-              <div className="log-table-row" key={r.time + i}>
-                <time>
-                  {new Date(r.time).toLocaleTimeString("zh-CN", {
-                    hour12: false,
-                  })}
-                </time>
-                <Badge
-                  tone={
-                    r.level === "error"
-                      ? "red"
-                      : r.level === "event"
-                        ? "green"
-                        : "neutral"
-                  }
-                >
-                  {r.level.toUpperCase()}
-                </Badge>
-                <p>{r.message}</p>
-              </div>
-            ))}
+          {rows.map((r, i) => (
+            <div className="log-table-row" key={r.id ?? `${r.time}-${i}`}>
+              <time>
+                {new Date(r.time).toLocaleTimeString("zh-CN", {
+                  hour12: false,
+                })}
+              </time>
+              <Badge
+                tone={
+                  r.level === "error"
+                    ? "red"
+                    : r.level === "event"
+                      ? "green"
+                      : "neutral"
+                }
+              >
+                {levelLabel[r.level] ?? r.level.toUpperCase()}
+              </Badge>
+              <p>{r.message}</p>
+            </div>
+          ))}
         </div>
       )}
     </Panel>

@@ -12,65 +12,256 @@
 
 #include <services/heat/triac_control.h>
 
+/*
+ * 串级 + 静态前馈热控架构（零新增传感器，完全兼容现有协议槽位）：
+ * - 外环（慢环，2000ms，使用 heat_pid / CMD 0x29）：
+ *   读取出雾口温度 PB11，结合 (目标温度, 雾量, 风量) 前馈基准锅温，
+ *   输出平滑钳位后的干锅目标温度 pot_target_deci_c（<= 92.0C）。
+ *   采用连续双向积分 + 遇限/内环饱和抗积分饱和 + 测量值微分低通滤波，
+ *   不再在 error <= 0 时暴力清零积分，彻底消除单环锯齿震荡。
+ * - 内环（快环，200ms，复用 preheat_pid / CMD 0x34）：
+ *   读取干锅温度 PA5，结合 (雾量, 风量) 保守功率前馈，直接驱动 TRIAC 功率。
+ *   预热阶段用内环将干锅平滑预充到目标工作锅温，实现预热->正式热疗无扰切换。
+ * - 诊断兼容：
+ *   heat_diag.output_delay_us 复用上报当前实时干锅目标温度 pot_target_deci_c (0.1C)，
+ *   heat_diag.i_term_raw 上报外环锅温积分项 (0.0001C，上位机 /10000 显示 °C)。
+ */
 struct heat_control_ctx {
-	StaticSemaphore_t lock_storage;
-	SemaphoreHandle_t lock;
-	pid_params_t outlet_pid;
-	pid_params_t preheat_pid;
+	pid_params_t outlet_pid;  /* 外环 PID (PB11 -> ΔT_pot) */
+	pid_params_t inner_pid;   /* 内环 PID (PA5 -> TRIAC ‰，复用 preheat_pid 槽位) */
 	heat_control_diag_t diag;
-	int16_t last_error_deci_c;
-	uint32_t last_pid_update_ms;
-	bool first_sample;
+
+	/* 外环状态 */
+	int32_t outer_p_raw;
+	int32_t outer_i_raw;
+	int32_t outer_d_filt_raw;
+	int16_t outer_last_meas_deci_c;
+	int16_t outer_hist_deci_c[5]; /* 最近 5 个外环周期（10s）的 PB11 历史，用于停滞判定 */
+	uint32_t last_outer_update_ms;
+	bool outer_first_sample;
+
+	/* 内环状态 */
+	int32_t inner_p_raw;
+	int32_t inner_i_raw;
+	int32_t inner_d_filt_raw;
+	int16_t inner_last_meas_deci_c;
+	int16_t pot_target_deci_c;
+	uint32_t last_inner_update_ms;
+	bool inner_first_sample;
+	bool inner_sat_high;
+	bool inner_sat_low;
+
+	/* 室温估计（开机从待机启动时捕获冷态 PB11，用于物理锅温前馈） */
+	int16_t ambient_deci_c;
+	bool ambient_valid;
+
 	bool pa5_heat_limited;
 };
 
 static struct heat_control_ctx heat_ctx;
 
-static void heat_control_reset_pid_terms_locked(void)
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
 {
-	heat_ctx.diag.saturated = false;
-	heat_ctx.diag.p_term_raw = 0;
-	heat_ctx.diag.i_term_raw = 0;
-	heat_ctx.diag.d_term_raw = 0;
-	heat_ctx.diag.output_delay_us = TRIAC_MAX_DELAY_US;
-	heat_ctx.diag.output_permille = 0U;
-	heat_ctx.first_sample = true;
-	heat_ctx.last_error_deci_c = 0;
-	heat_ctx.last_pid_update_ms = 0U;
+	if (v < lo) {
+		return lo;
+	}
+	if (v > hi) {
+		return hi;
+	}
+	return v;
 }
 
-static void heat_control_prepare_phase_locked(heat_control_phase_t phase)
+static int16_t clamp_i16(int32_t v, int16_t lo, int16_t hi)
 {
-	if (heat_ctx.diag.phase == phase) {
+	if (v < (int32_t)lo) {
+		return lo;
+	}
+	if (v > (int32_t)hi) {
+		return hi;
+	}
+	return (int16_t)v;
+}
+
+static int16_t heat_control_pot_target_min(int16_t target_outlet_deci_c)
+{
+	int32_t lo = (int32_t)target_outlet_deci_c + APP_HEAT_POT_TARGET_MIN_OFFSET_DECI_C;
+
+	return clamp_i16(lo, 0, APP_HEAT_POT_TARGET_MAX_DECI_C);
+}
+
+/*
+ * 室温自适应物理锅温前馈：
+ * - 根据实测传热效率 η ≈ 0.335 计算平衡锅温：T_amb + (target - T_amb) / η；
+ * - 叠加雾量与风量档位微调，在 16C 低温冬季与 28C 夏季均可一步落到真实平衡点附近。
+ */
+static int16_t heat_control_calc_pot_ff(int16_t target_outlet_deci_c,
+					mist_level_t mist_level,
+					air_level_t air_level)
+{
+	int32_t amb = (int32_t)heat_ctx.ambient_deci_c;
+	int32_t delta = (int32_t)target_outlet_deci_c - amb;
+	int32_t pot;
+
+	if (delta < 0) {
+		delta = 0;
+	}
+	pot = amb + ((delta * 1000) / APP_HEAT_TRANSFER_ETA_PERMILLE);
+
+	switch (mist_level) {
+	case MIST_LEVEL_UI_LOW:
+		pot += APP_HEAT_FF_POT_MIST_LOW_DECI_C;
+		break;
+	case MIST_LEVEL_UI_MID:
+		pot += APP_HEAT_FF_POT_MIST_MID_DECI_C;
+		break;
+	case MIST_LEVEL_UI_HIGH:
+		pot += APP_HEAT_FF_POT_MIST_HIGH_DECI_C;
+		break;
+	case MIST_LEVEL_UI_OFF:
+	default:
+		break;
+	}
+
+	switch (air_level) {
+	case AIR_LEVEL_LOW:
+		pot += APP_HEAT_FF_POT_AIR_LOW_DECI_C;
+		break;
+	case AIR_LEVEL_MID:
+		pot += APP_HEAT_FF_POT_AIR_MID_DECI_C;
+		break;
+	case AIR_LEVEL_HIGH:
+		pot += APP_HEAT_FF_POT_AIR_HIGH_DECI_C;
+		break;
+	case AIR_LEVEL_OFF:
+	default:
+		break;
+	}
+
+	return clamp_i16(pot,
+			 heat_control_pot_target_min(target_outlet_deci_c),
+			 APP_HEAT_POT_TARGET_MAX_DECI_C);
+}
+
+/*
+ * 静态功率前馈：热疗中根据雾量与风量给出保守基础功率（‰），让切档即时响应。
+ */
+static uint16_t heat_control_calc_power_ff(mist_level_t mist_level, air_level_t air_level)
+{
+	uint32_t power = APP_HEAT_FF_POWER_BASE_PERMILLE;
+
+	switch (mist_level) {
+	case MIST_LEVEL_UI_LOW:
+		power += APP_HEAT_FF_POWER_MIST_LOW_PERMILLE;
+		break;
+	case MIST_LEVEL_UI_MID:
+		power += APP_HEAT_FF_POWER_MIST_MID_PERMILLE;
+		break;
+	case MIST_LEVEL_UI_HIGH:
+		power += APP_HEAT_FF_POWER_MIST_HIGH_PERMILLE;
+		break;
+	case MIST_LEVEL_UI_OFF:
+	default:
+		break;
+	}
+
+	switch (air_level) {
+	case AIR_LEVEL_LOW:
+		power += APP_HEAT_FF_POWER_AIR_LOW_PERMILLE;
+		break;
+	case AIR_LEVEL_MID:
+		power += APP_HEAT_FF_POWER_AIR_MID_PERMILLE;
+		break;
+	case AIR_LEVEL_HIGH:
+		power += APP_HEAT_FF_POWER_AIR_HIGH_PERMILLE;
+		break;
+	case AIR_LEVEL_OFF:
+	default:
+		break;
+	}
+
+	if (power > APP_HEAT_PID_OUTPUT_MAX_PERMILLE) {
+		power = APP_HEAT_PID_OUTPUT_MAX_PERMILLE;
+	}
+	return (uint16_t)power;
+}
+
+/*
+ * 动态快升功率包络：
+ * - 出口温度远离目标（误差 >= 3.0C）时放开至快升上限，加速干锅蓄热与出口升温；
+ * - 进入 3.0C..1.0C 逼近区后线性收窄；
+ * - 进入目标 1.0C 范围内严格回归稳态上限，保证平稳控温与零超调。
+ */
+static uint16_t heat_control_calc_running_max_permille(int16_t error_out)
+{
+	uint16_t steady_max = APP_HEAT_PID_OUTPUT_MAX_PERMILLE;
+	uint16_t fast_max = (APP_HEAT_FAST_RISE_MAX_PERMILLE > steady_max) ?
+			    APP_HEAT_FAST_RISE_MAX_PERMILLE : steady_max;
+
+	if (error_out <= APP_HEAT_FAST_RISE_START_ERR_DECI_C) {
+		return steady_max;
+	}
+	if (error_out >= APP_HEAT_FAST_RISE_FULL_ERR_DECI_C) {
+		return fast_max;
+	}
+
+	uint32_t span = (uint32_t)(APP_HEAT_FAST_RISE_FULL_ERR_DECI_C -
+				   APP_HEAT_FAST_RISE_START_ERR_DECI_C);
+	uint32_t offset = (uint32_t)(error_out - APP_HEAT_FAST_RISE_START_ERR_DECI_C);
+	return (uint16_t)(steady_max + (((uint32_t)(fast_max - steady_max) * offset) / span));
+}
+
+static void heat_control_reset_outer(void)
+{
+	heat_ctx.outer_p_raw = 0;
+	heat_ctx.outer_i_raw = 0;
+	heat_ctx.outer_d_filt_raw = 0;
+	heat_ctx.outer_last_meas_deci_c = 0;
+	memset(heat_ctx.outer_hist_deci_c, 0, sizeof(heat_ctx.outer_hist_deci_c));
+	heat_ctx.last_outer_update_ms = 0U;
+	heat_ctx.outer_first_sample = true;
+}
+
+static void heat_control_reset_inner(void)
+{
+	heat_ctx.inner_p_raw = 0;
+	heat_ctx.inner_i_raw = 0;
+	heat_ctx.inner_d_filt_raw = 0;
+	heat_ctx.inner_last_meas_deci_c = 0;
+	heat_ctx.pot_target_deci_c = 0;
+	heat_ctx.last_inner_update_ms = 0U;
+	heat_ctx.inner_first_sample = true;
+	heat_ctx.inner_sat_high = false;
+	heat_ctx.inner_sat_low = false;
+}
+
+static void heat_control_reset_all(void)
+{
+	memset(&heat_ctx.diag, 0, sizeof(heat_ctx.diag));
+	heat_ctx.diag.phase = HEAT_CONTROL_PHASE_IDLE;
+	heat_control_reset_outer();
+	heat_control_reset_inner();
+}
+
+static void heat_control_prepare_phase(heat_control_phase_t phase)
+{
+	heat_control_phase_t prev = heat_ctx.diag.phase;
+
+	if (prev == phase) {
+		return;
+	}
+
+	/* 预热 -> 正式热疗无扰交接：保留内环锅温跟踪状态，仅复位外环起步。 */
+	if ((prev == HEAT_CONTROL_PHASE_PB11_FULL_POWER) &&
+	    (phase == HEAT_CONTROL_PHASE_PB11_OUTLET)) {
+		heat_control_reset_outer();
+		heat_ctx.diag.phase = phase;
 		return;
 	}
 
 	memset(&heat_ctx.diag, 0, sizeof(heat_ctx.diag));
 	heat_ctx.diag.phase = phase;
-	heat_control_reset_pid_terms_locked();
-}
-
-static void heat_control_publish_idle_diag_locked(heat_control_phase_t phase,
-					       int16_t measured_temp,
-					       int16_t target_temp,
-					       int16_t error_deci_c)
-{
-	heat_control_prepare_phase_locked(phase);
-	heat_ctx.diag.enabled = false;
-	heat_ctx.diag.measured_temp_deci_c = measured_temp;
-	heat_ctx.diag.target_temp_deci_c = target_temp;
-	heat_ctx.diag.error_deci_c = error_deci_c;
-	heat_control_reset_pid_terms_locked();
-}
-
-static void heat_control_reset_locked(void)
-{
-	memset(&heat_ctx.diag, 0, sizeof(heat_ctx.diag));
-	heat_ctx.diag.phase = HEAT_CONTROL_PHASE_IDLE;
-	heat_ctx.diag.output_delay_us = TRIAC_MAX_DELAY_US;
-	heat_ctx.first_sample = true;
-	heat_ctx.last_error_deci_c = 0;
-	heat_ctx.last_pid_update_ms = 0U;
+	heat_control_reset_outer();
+	heat_control_reset_inner();
 }
 
 static bool heat_control_pid_valid(const pid_params_t *pid)
@@ -86,45 +277,139 @@ static bool heat_control_pid_valid(const pid_params_t *pid)
 	       (pid->integral_limit_permille <= APP_HEAT_PID_I_LIMIT_MAX);
 }
 
+/*
+ * 内环单步更新：根据干锅目标温度 pot_target_deci_c 和实测 PA5 温度计算 TRIAC 功率 (‰)。
+ */
+static uint16_t heat_control_step_inner(int16_t pot_target_deci_c,
+					int16_t kettle_temp_deci_c,
+					uint16_t power_ff_permille,
+					uint16_t output_max_permille,
+					uint32_t now_ms)
+{
+	const pid_params_t *pid = &heat_ctx.inner_pid;
+	int16_t error_pot = pot_target_deci_c - kettle_temp_deci_c;
+	int32_t ff_raw = (int32_t)power_ff_permille * 1000;
+	int32_t max_raw = (int32_t)output_max_permille * 1000;
+	uint32_t elapsed_ms = (heat_ctx.last_inner_update_ms == 0U) ?
+			      APP_HEAT_INNER_PID_PERIOD_MS :
+			      (now_ms - heat_ctx.last_inner_update_ms);
+
+	heat_ctx.pot_target_deci_c = pot_target_deci_c;
+
+	if (elapsed_ms >= APP_HEAT_INNER_PID_PERIOD_MS) {
+		int32_t i_limit_permille = pid->integral_limit_permille;
+		int32_t i_pos_limit_raw;
+		int32_t i_neg_limit_raw;
+		int64_t integral_raw;
+		int32_t candidate_i_raw;
+		int32_t output_candidate;
+
+		heat_ctx.last_inner_update_ms = now_ms;
+		heat_ctx.inner_p_raw = pid->kp_milli * error_pot;
+
+		if (heat_ctx.inner_first_sample) {
+			heat_ctx.inner_d_filt_raw = 0;
+		} else {
+			int16_t d_meas = kettle_temp_deci_c - heat_ctx.inner_last_meas_deci_c;
+			int64_t d_inst = -((int64_t)pid->kd_milli * d_meas * 1000) /
+					 (int64_t)elapsed_ms;
+			heat_ctx.inner_d_filt_raw =
+				(heat_ctx.inner_d_filt_raw + (int32_t)d_inst) / 2;
+		}
+		heat_ctx.inner_last_meas_deci_c = kettle_temp_deci_c;
+		heat_ctx.inner_first_sample = false;
+
+		if (i_limit_permille > (int32_t)output_max_permille) {
+			i_limit_permille = (int32_t)output_max_permille;
+		}
+		i_pos_limit_raw = i_limit_permille * 1000;
+		/* 允许负积分最高抵消全部前馈功率，防止前馈偏高时锅温产生静差。 */
+		i_neg_limit_raw = -ff_raw;
+		if (i_neg_limit_raw < -i_pos_limit_raw) {
+			i_neg_limit_raw = -i_pos_limit_raw;
+		}
+
+		integral_raw = (int64_t)heat_ctx.inner_i_raw +
+			       ((int64_t)pid->ki_milli * error_pot * (int64_t)elapsed_ms) / 1000;
+		if (integral_raw > i_pos_limit_raw) {
+			integral_raw = i_pos_limit_raw;
+		}
+		if (integral_raw < i_neg_limit_raw) {
+			integral_raw = i_neg_limit_raw;
+		}
+		candidate_i_raw = (int32_t)integral_raw;
+
+		/* 条件抗积分饱和 + 内环大误差爬坡积分分离（远离目标锅温 > 2.0C 时不正向积风，消除 88->92C 过冲）。 */
+		output_candidate = ff_raw + heat_ctx.inner_p_raw + candidate_i_raw +
+				   heat_ctx.inner_d_filt_raw;
+		bool block_inner_up = ((output_candidate > max_raw) ||
+				       (error_pot > APP_HEAT_INNER_I_SEPARATION_DECI_C)) &&
+				      (candidate_i_raw > heat_ctx.inner_i_raw);
+		bool block_inner_dn = (output_candidate < 0) &&
+				      (candidate_i_raw < heat_ctx.inner_i_raw);
+		if (!block_inner_up && !block_inner_dn) {
+			heat_ctx.inner_i_raw = candidate_i_raw;
+		} else {
+			/* 确保在上限收缩（如预热->热疗交接）时现有积分同步收敛进新限幅。 */
+			heat_ctx.inner_i_raw = clamp_i32(heat_ctx.inner_i_raw,
+							 i_neg_limit_raw, i_pos_limit_raw);
+		}
+	}
+
+	int32_t output_raw = ff_raw + heat_ctx.inner_p_raw + heat_ctx.inner_i_raw +
+			     heat_ctx.inner_d_filt_raw;
+
+	heat_ctx.inner_sat_high = output_raw >= max_raw;
+	heat_ctx.inner_sat_low = output_raw <= 0;
+
+	if (output_raw <= 0) {
+		return 0U;
+	}
+
+	uint32_t output_permille = (uint32_t)(output_raw / 1000);
+	if (output_permille > output_max_permille) {
+		output_permille = output_max_permille;
+	}
+	return (uint16_t)output_permille;
+}
+
 int heat_control_init(void)
 {
-	heat_ctx.lock = xSemaphoreCreateMutexStatic(&heat_ctx.lock_storage);
-	configASSERT(heat_ctx.lock != NULL);
+	memset(&heat_ctx, 0, sizeof(heat_ctx));
 	heat_ctx.outlet_pid.kp_milli = APP_HEAT_PID_KP_DEFAULT_MILLI;
 	heat_ctx.outlet_pid.ki_milli = APP_HEAT_PID_KI_DEFAULT_MILLI;
 	heat_ctx.outlet_pid.kd_milli = APP_HEAT_PID_KD_DEFAULT_MILLI;
 	heat_ctx.outlet_pid.integral_limit_permille = APP_HEAT_PID_I_LIMIT_DEFAULT;
-	heat_ctx.preheat_pid.kp_milli = APP_HEAT_PREHEAT_PID_KP_DEFAULT_MILLI;
-	heat_ctx.preheat_pid.ki_milli = APP_HEAT_PREHEAT_PID_KI_DEFAULT_MILLI;
-	heat_ctx.preheat_pid.kd_milli = APP_HEAT_PREHEAT_PID_KD_DEFAULT_MILLI;
-	heat_ctx.preheat_pid.integral_limit_permille = APP_HEAT_PREHEAT_PID_I_LIMIT_DEFAULT;
-	heat_control_reset_locked();
+
+	heat_ctx.inner_pid.kp_milli = APP_HEAT_INNER_PID_KP_DEFAULT_MILLI;
+	heat_ctx.inner_pid.ki_milli = APP_HEAT_INNER_PID_KI_DEFAULT_MILLI;
+	heat_ctx.inner_pid.kd_milli = APP_HEAT_INNER_PID_KD_DEFAULT_MILLI;
+	heat_ctx.inner_pid.integral_limit_permille = APP_HEAT_INNER_PID_I_LIMIT_DEFAULT;
+
+	heat_ctx.ambient_deci_c = APP_HEAT_AMBIENT_DEFAULT_DECI_C;
+	heat_ctx.ambient_valid = false;
+
+	heat_control_reset_all();
 	return triac_control_init();
 }
 
 fault_code_t heat_control_step(const telemetry_status_t *status)
 {
-	const pid_params_t *active_pid;
 	heat_control_phase_t phase;
 	heat_control_phase_t previous_phase;
 	int16_t outlet_temp;
 	int16_t kettle_temp;
-	int16_t overtemp_protect_temp;
-	int16_t measured_temp;
+	int16_t outlet2_temp;
 	int16_t target_temp;
-	int16_t error_deci_c;
-	int16_t pid_error_delta_deci_c;
-	int32_t i_limit_raw;
-	int32_t output_raw;
-	int32_t candidate_i_term_raw;
-	int64_t integral_raw;
-	uint32_t output_permille;
-	uint32_t output_max_permille;
-	uint32_t pid_period_ms;
+	int16_t error_out;
+	int16_t pot_ff;
+	int16_t pot_min;
+	int16_t pot_target;
+	uint16_t power_ff;
+	uint16_t output_max_permille;
+	uint16_t output_permille;
 	uint32_t now_ms;
-	uint32_t elapsed_ms;
 	bool was_limited;
-	bool phase_changed;
 
 	if (status == NULL) {
 		return FAULT_INIT_FAILED;
@@ -132,11 +417,17 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 
 	outlet_temp = status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1];
 	kettle_temp = status->sensors.ntc_deci_c[BOARD_NTC_KETTLE];
-	overtemp_protect_temp = status->sensors.ntc_deci_c[BOARD_NTC_OUTLET2];
+	outlet2_temp = status->sensors.ntc_deci_c[BOARD_NTC_OUTLET2];
 
 	if ((status->config.mode != TREATMENT_MODE_HOT) ||
 	    ((status->state != TREATMENT_STATE_PREHEATING) &&
 	     (status->state != TREATMENT_STATE_RUNNING_HOT))) {
+		heat_control_stop();
+		return FAULT_NONE;
+	}
+
+	/* Wait for the first complete ADC snapshot before driving the heater. */
+	if (status->sensors.ntc_raw_max == 0U) {
 		heat_control_stop();
 		return FAULT_NONE;
 	}
@@ -155,177 +446,226 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 		return FAULT_SENSOR_NTC_SHORT;
 	}
 
-	if (overtemp_protect_temp >= APP_OUTLET1_OVER_TEMP_FAULT_DECI_C) {
+	if ((outlet_temp >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C) ||
+	    (outlet2_temp >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C)) {
 		heat_control_stop();
 		return FAULT_OVER_TEMP;
 	}
 
 	now_ms = runtime_now_ms();
-	phase = (outlet_temp < APP_HEAT_FULL_POWER_BELOW_DECI_C) ?
+	phase = (status->state == TREATMENT_STATE_PREHEATING) ?
 		HEAT_CONTROL_PHASE_PB11_FULL_POWER : HEAT_CONTROL_PHASE_PB11_OUTLET;
-	measured_temp = outlet_temp;
-	if (phase == HEAT_CONTROL_PHASE_PB11_FULL_POWER) {
-		target_temp = APP_HEAT_FULL_POWER_BELOW_DECI_C;
-		output_max_permille = APP_HEAT_FULL_POWER_PERMILLE;
-	} else {
-		target_temp = (int16_t)status->config.target_temp_deci_c;
-		output_max_permille = APP_HEAT_PID_OUTPUT_MAX_PERMILLE;
-	}
-	error_deci_c = target_temp - measured_temp;
 
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
+	target_temp = (int16_t)status->config.target_temp_deci_c;
+	error_out = target_temp - outlet_temp;
+
 	previous_phase = heat_ctx.diag.phase;
-	heat_control_prepare_phase_locked(phase);
-	phase_changed = previous_phase != phase;
-	xSemaphoreGive(heat_ctx.lock);
-
-	if (phase_changed) {
-		LOG_INF("heat phase changed: PB11=%d threshold=%d phase=%u",
-			outlet_temp, APP_HEAT_FULL_POWER_BELOW_DECI_C, (unsigned int)phase);
+	/* 从待机启动新疗程时，若 PB11 处于正常室温范围，捕获当前环境温度用于物理锅温前馈。 */
+	if (((previous_phase == HEAT_CONTROL_PHASE_IDLE) || !heat_ctx.ambient_valid) &&
+	    (outlet_temp >= APP_HEAT_AMBIENT_MIN_DECI_C) &&
+	    (outlet_temp <= APP_HEAT_AMBIENT_MAX_DECI_C)) {
+		heat_ctx.ambient_deci_c = outlet_temp;
+		heat_ctx.ambient_valid = true;
+	}
+	heat_control_prepare_phase(phase);
+	if (previous_phase != phase) {
+		LOG_INF("heat cascade phase: PB11=%d PA5=%d phase=%u",
+			outlet_temp, kettle_temp, (unsigned int)phase);
 	}
 
-	if (kettle_temp >= APP_HEAT_PA5_STOP_DECI_C) {
-		xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
-		was_limited = heat_ctx.pa5_heat_limited;
-		heat_ctx.pa5_heat_limited = true;
-		heat_control_publish_idle_diag_locked(phase, measured_temp, target_temp,
-						      error_deci_c);
-		xSemaphoreGive(heat_ctx.lock);
+	/* 计算当前目标与雾/风档位对应的静态前馈基准锅温。 */
+	pot_ff = heat_control_calc_pot_ff(target_temp, status->config.mist_level,
+					  status->config.air_level);
+	pot_min = heat_control_pot_target_min(target_temp);
 
+	/* PA5 硬安全干锅限温（95.0C 停热，93.0C 恢复），作为 92.0C 串级限幅外的第二道保险。 */
+	was_limited = heat_ctx.pa5_heat_limited;
+	if (kettle_temp >= APP_HEAT_PA5_STOP_DECI_C) {
+		heat_ctx.pa5_heat_limited = true;
+	} else if (was_limited && (kettle_temp <= APP_HEAT_PA5_RESUME_DECI_C)) {
+		heat_ctx.pa5_heat_limited = false;
+	}
+
+	if (heat_ctx.pa5_heat_limited) {
+		heat_ctx.diag.enabled = false;
+		heat_ctx.diag.saturated = false;
+		heat_ctx.diag.measured_temp_deci_c = outlet_temp;
+		heat_ctx.diag.target_temp_deci_c = target_temp;
+		heat_ctx.diag.error_deci_c = error_out;
+		heat_ctx.diag.output_permille = 0U;
+		heat_ctx.diag.output_delay_us = (uint16_t)pot_ff;
+		heat_ctx.inner_i_raw = 0;
 		if (!was_limited) {
 			LOG_WRN("PA5 heat cutoff active: temp=%d cutoff=%u phase=%u",
 				kettle_temp, (unsigned int)APP_HEAT_PA5_STOP_DECI_C,
 				(unsigned int)phase);
 		}
-
 		(void)triac_control_stop();
 		return FAULT_NONE;
 	}
 
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
-	was_limited = heat_ctx.pa5_heat_limited;
-	heat_ctx.pa5_heat_limited = false;
-	xSemaphoreGive(heat_ctx.lock);
-
 	if (was_limited) {
-		LOG_INF("PA5 recovered below heat cutoff: temp=%d cutoff=%u phase=%u",
-			kettle_temp, (unsigned int)APP_HEAT_PA5_STOP_DECI_C,
+		LOG_INF("PA5 recovered below heat cutoff: temp=%d resume=%u phase=%u",
+			kettle_temp, (unsigned int)APP_HEAT_PA5_RESUME_DECI_C,
 			(unsigned int)phase);
 	}
 
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
-	heat_control_prepare_phase_locked(phase);
-	heat_ctx.diag.enabled = true;
-	heat_ctx.diag.measured_temp_deci_c = measured_temp;
-	heat_ctx.diag.target_temp_deci_c = target_temp;
-	heat_ctx.diag.error_deci_c = error_deci_c;
-
 	if (phase == HEAT_CONTROL_PHASE_PB11_FULL_POWER) {
-		heat_ctx.diag.saturated = false;
-		heat_ctx.diag.p_term_raw = 0;
+		/*
+		 * 串级预热阶段：用内环把 PA5 干锅平滑预充到目标工作锅温（略提前 6.0C 蓄热，不低于 60.0C）。
+		 * 冷锅时内环输出满功率快速升温，切入正式热疗开雾时锅体已充分蓄热。
+		 */
+		int32_t pre_target = (int32_t)pot_ff + 60;
+		if (pre_target < APP_HEAT_PREHEAT_POT_READY_DECI_C) {
+			pre_target = APP_HEAT_PREHEAT_POT_READY_DECI_C;
+		}
+		pot_target = clamp_i16(pre_target, pot_min, APP_HEAT_POT_TARGET_MAX_DECI_C);
+		power_ff = 0U;
+		output_max_permille = APP_HEAT_FULL_POWER_PERMILLE;
+		heat_ctx.diag.p_term_raw = heat_ctx.inner_p_raw;
 		heat_ctx.diag.i_term_raw = 0;
 		heat_ctx.diag.d_term_raw = 0;
-		heat_ctx.diag.output_permille = (uint16_t)output_max_permille;
-		heat_ctx.diag.output_delay_us = 0U;
-		xSemaphoreGive(heat_ctx.lock);
-		triac_control_set_output_permille((uint16_t)output_max_permille);
-		triac_control_set_enabled(true);
-		return FAULT_NONE;
-	}
-
-	/* PB11 达到出口目标后立即停热并清空 PID 积分。 */
-	if (error_deci_c <= 0) {
-		heat_control_publish_idle_diag_locked(phase, measured_temp, target_temp,
-						      error_deci_c);
-		xSemaphoreGive(heat_ctx.lock);
-		(void)triac_control_stop();
-		return FAULT_NONE;
-	}
-
-	pid_period_ms = APP_HEAT_PID_PERIOD_MS;
-	elapsed_ms = (heat_ctx.last_pid_update_ms == 0U) ?
-		     pid_period_ms : (now_ms - heat_ctx.last_pid_update_ms);
-
-	if (elapsed_ms < pid_period_ms) {
-		output_raw = heat_ctx.diag.p_term_raw + heat_ctx.diag.i_term_raw +
-			     heat_ctx.diag.d_term_raw;
-		if (output_raw < 0) {
-			output_raw = 0;
-		}
-		output_permille = (uint32_t)(output_raw / 1000);
-		heat_ctx.diag.saturated = output_permille >= output_max_permille;
-		if (output_permille > output_max_permille) {
-			output_permille = output_max_permille;
-		}
-		heat_ctx.diag.output_permille = (uint16_t)output_permille;
-		heat_ctx.diag.output_delay_us =
-			(output_permille == 0U) ? TRIAC_MAX_DELAY_US : 0U;
-		xSemaphoreGive(heat_ctx.lock);
-		if (output_permille == 0U) {
-			(void)triac_control_stop();
-		} else {
-			triac_control_set_output_permille((uint16_t)output_permille);
-			triac_control_set_enabled(true);
-		}
-		return FAULT_NONE;
-	}
-	heat_ctx.last_pid_update_ms = now_ms;
-	active_pid = &heat_ctx.outlet_pid;
-
-	heat_ctx.diag.p_term_raw = active_pid->kp_milli * error_deci_c;
-	if (heat_ctx.first_sample) {
-		heat_ctx.diag.d_term_raw = 0;
 	} else {
-		pid_error_delta_deci_c = error_deci_c - heat_ctx.last_error_deci_c;
-		heat_ctx.diag.d_term_raw = active_pid->kd_milli * pid_error_delta_deci_c;
+		/*
+		 * 正式热疗阶段：外环（2s 周期）根据 PB11 误差动态微调目标锅温 ΔT_pot，
+		 * 叠加室温自适应贴眼前馈基准锅温 pot_ff 后交给内环（200ms 周期）稳控 PA5。
+		 */
+		uint32_t outer_elapsed = (heat_ctx.last_outer_update_ms == 0U) ?
+					 APP_HEAT_PID_PERIOD_MS :
+					 (now_ms - heat_ctx.last_outer_update_ms);
+
+		if (outer_elapsed >= APP_HEAT_PID_PERIOD_MS) {
+			const pid_params_t *opid = &heat_ctx.outlet_pid;
+			int32_t i_limit_raw = opid->integral_limit_permille * 1000;
+			int64_t integral_raw;
+			int32_t candidate_i_raw;
+			int32_t pot_candidate;
+			int16_t d_meas = 0;
+			int16_t d10_meas = 0;
+
+			heat_ctx.last_outer_update_ms = now_ms;
+			heat_ctx.outer_p_raw = opid->kp_milli * error_out;
+
+			/* 测量值微分 + 一阶低通滤波 + 逼近目标（10.0C 内）上升沿 3 倍预测刹车，防热惯性冲顶。 */
+			if (heat_ctx.outer_first_sample) {
+				heat_ctx.outer_d_filt_raw = 0;
+				for (size_t k = 0; k < 5U; ++k) {
+					heat_ctx.outer_hist_deci_c[k] = outlet_temp;
+				}
+			} else {
+				d_meas = outlet_temp - heat_ctx.outer_last_meas_deci_c;
+				d10_meas = outlet_temp - heat_ctx.outer_hist_deci_c[0];
+				for (size_t k = 0; k < 4U; ++k) {
+					heat_ctx.outer_hist_deci_c[k] = heat_ctx.outer_hist_deci_c[k + 1U];
+				}
+				heat_ctx.outer_hist_deci_c[4] = outlet_temp;
+
+				int64_t d_inst = -((int64_t)opid->kd_milli * d_meas * 1000) /
+						 (int64_t)outer_elapsed;
+				if ((d_meas > 0) && (error_out < APP_HEAT_BRAKE_BAND_DECI_C)) {
+					d_inst = d_inst * 3;
+				}
+				heat_ctx.outer_d_filt_raw =
+					(heat_ctx.outer_d_filt_raw + (int32_t)d_inst) / 2;
+			}
+			heat_ctx.outer_last_meas_deci_c = outlet_temp;
+			heat_ctx.outer_first_sample = false;
+
+			/* 连续双向积分（不再在 error <= 0 时清零），实现零稳态静差。 */
+			integral_raw = (int64_t)heat_ctx.outer_i_raw +
+				       ((int64_t)opid->ki_milli * error_out *
+					(int64_t)outer_elapsed) / 1000;
+			if (integral_raw > i_limit_raw) {
+				integral_raw = i_limit_raw;
+			}
+			if (integral_raw < -i_limit_raw) {
+				integral_raw = -i_limit_raw;
+			}
+			candidate_i_raw = (int32_t)integral_raw;
+
+			pot_candidate = (int32_t)pot_ff +
+					(heat_ctx.outer_p_raw + candidate_i_raw +
+					 heat_ctx.outer_d_filt_raw) / 1000;
+
+			/*
+			 * 10s 停滞门控积分分离 + 串级双层抗饱和：
+			 * - PB11 在 10s 窗口内仍在明显升温（>= 0.3C / 10s，即 >= 0.03C/s）时冻结正向积分，
+			 *   避免贴眼 110s 慢响应期间外环积分积风；
+			 * - 一旦 PB11 爬坡放缓或停滞（< 0.3C / 10s）且仍未达标，立即开放积分补足锅温。
+			 */
+			bool still_climbing = (d10_meas >= 1);
+			bool block_up = ((pot_candidate > APP_HEAT_POT_TARGET_MAX_DECI_C) ||
+					 heat_ctx.inner_sat_high ||
+					 still_climbing) &&
+					(candidate_i_raw > heat_ctx.outer_i_raw);
+			bool block_down = ((pot_candidate < (int32_t)pot_min) ||
+					   heat_ctx.inner_sat_low) &&
+					  (candidate_i_raw < heat_ctx.outer_i_raw);
+
+			if (!block_up && !block_down) {
+				heat_ctx.outer_i_raw = candidate_i_raw;
+			}
+		}
+
+		int32_t outer_i_deci_c = heat_ctx.outer_i_raw / 1000;
+		int32_t outer_d_deci_c = heat_ctx.outer_d_filt_raw / 1000;
+		int32_t delta_pot_deci_c = (heat_ctx.outer_p_raw + heat_ctx.outer_i_raw +
+					    heat_ctx.outer_d_filt_raw) / 1000;
+		/*
+		 * 预测早收油轨迹：
+		 * - 远离目标（误差 > 6.5C）时允许阶段性提前抬升锅温（最高 +10.0C）加速升温，
+		 *   随误差进入 13.0C -> 6.5C 线性撤回至 0，提前放凉高保温干锅；
+		 * - 靠近目标（误差 <= 6.5C）后严格限制单靠比例项最多超出 (pot_ff + outer_I) +1.0C，防过充超调。
+		 */
+		if (error_out > APP_HEAT_EARLY_BOOST_LOW_ERR_DECI_C) {
+			int32_t boost_deci_c;
+			if (error_out >= APP_HEAT_EARLY_BOOST_HIGH_ERR_DECI_C) {
+				boost_deci_c = APP_HEAT_EARLY_BOOST_MAX_DECI_C;
+			} else {
+				int32_t span = APP_HEAT_EARLY_BOOST_HIGH_ERR_DECI_C -
+					       APP_HEAT_EARLY_BOOST_LOW_ERR_DECI_C;
+				boost_deci_c = (APP_HEAT_EARLY_BOOST_MAX_DECI_C *
+						(error_out - APP_HEAT_EARLY_BOOST_LOW_ERR_DECI_C)) /
+					       span;
+			}
+			int32_t guided = outer_i_deci_c + boost_deci_c + outer_d_deci_c;
+			if (delta_pot_deci_c > (outer_i_deci_c + boost_deci_c)) {
+				delta_pot_deci_c = outer_i_deci_c + boost_deci_c;
+			}
+			if (delta_pot_deci_c < guided) {
+				delta_pot_deci_c = guided;
+			}
+		} else if (delta_pot_deci_c > (outer_i_deci_c + APP_HEAT_OUTER_P_BOOST_MAX_DECI_C)) {
+			delta_pot_deci_c = outer_i_deci_c + APP_HEAT_OUTER_P_BOOST_MAX_DECI_C;
+		}
+		pot_target = clamp_i16((int32_t)pot_ff + delta_pot_deci_c,
+				       pot_min, APP_HEAT_POT_TARGET_MAX_DECI_C);
+		power_ff = heat_control_calc_power_ff(status->config.mist_level,
+						      status->config.air_level);
+		output_max_permille = heat_control_calc_running_max_permille(error_out);
+
+		heat_ctx.diag.p_term_raw = heat_ctx.outer_p_raw;
+		heat_ctx.diag.i_term_raw = heat_ctx.outer_i_raw;
+		heat_ctx.diag.d_term_raw = heat_ctx.outer_d_filt_raw;
 	}
 
-	candidate_i_term_raw = heat_ctx.diag.i_term_raw;
-	integral_raw = (int64_t)heat_ctx.diag.i_term_raw +
-		       ((int64_t)active_pid->ki_milli * error_deci_c * elapsed_ms) / 100;
-	i_limit_raw = active_pid->integral_limit_permille * 1000;
-	if (integral_raw > i_limit_raw) {
-		integral_raw = i_limit_raw;
-	}
-	if (integral_raw < -i_limit_raw) {
-		integral_raw = -i_limit_raw;
-	}
-	candidate_i_term_raw = (int32_t)integral_raw;
+	output_permille = heat_control_step_inner(pot_target, kettle_temp,
+						  power_ff, output_max_permille, now_ms);
 
-	/* 正误差且输出已饱和时不接受新的积分，防止高延迟反馈造成 windup。 */
-	output_raw = heat_ctx.diag.p_term_raw + candidate_i_term_raw +
-		     heat_ctx.diag.d_term_raw;
-	if ((output_raw <= (int32_t)(output_max_permille * 1000U)) ||
-	    (candidate_i_term_raw <= heat_ctx.diag.i_term_raw)) {
-		heat_ctx.diag.i_term_raw = candidate_i_term_raw;
-	}
-
-	heat_ctx.last_error_deci_c = error_deci_c;
-	heat_ctx.first_sample = false;
-	output_raw = heat_ctx.diag.p_term_raw + heat_ctx.diag.i_term_raw +
-		     heat_ctx.diag.d_term_raw;
-	if (output_raw < 0) {
-		output_raw = 0;
-	}
-
-	output_permille = (uint32_t)(output_raw / 1000);
-	heat_ctx.diag.saturated = output_permille >= output_max_permille;
-	if (output_permille > output_max_permille) {
-		output_permille = output_max_permille;
-	}
-	heat_ctx.diag.output_permille = (uint16_t)output_permille;
+	heat_ctx.diag.enabled = true;
+	heat_ctx.diag.saturated = heat_ctx.inner_sat_high;
+	heat_ctx.diag.measured_temp_deci_c = outlet_temp;
+	heat_ctx.diag.target_temp_deci_c = target_temp;
+	heat_ctx.diag.error_deci_c = error_out;
+	heat_ctx.diag.output_permille = output_permille;
+	heat_ctx.diag.output_delay_us = (uint16_t)pot_target;
 
 	if (output_permille == 0U) {
-		heat_ctx.diag.output_delay_us = TRIAC_MAX_DELAY_US;
-		xSemaphoreGive(heat_ctx.lock);
 		(void)triac_control_stop();
 		return FAULT_NONE;
 	}
 
-	heat_ctx.diag.output_delay_us = 0U;
-	xSemaphoreGive(heat_ctx.lock);
-
-	triac_control_set_output_permille((uint16_t)output_permille);
+	triac_control_set_output_permille(output_permille);
 	triac_control_set_enabled(true);
 	return FAULT_NONE;
 }
@@ -356,12 +696,14 @@ fault_code_t heat_control_keep_warm_step(const telemetry_status_t *status)
 	}
 
 	if (status->sensors.ntc_open[BOARD_NTC_KETTLE] ||
+	    status->sensors.ntc_open[BOARD_NTC_OUTLET1] ||
 	    status->sensors.ntc_open[BOARD_NTC_OUTLET2]) {
 		heat_control_stop();
 		return FAULT_SENSOR_NTC_OPEN;
 	}
 
 	if (status->sensors.ntc_short[BOARD_NTC_KETTLE] ||
+	    status->sensors.ntc_short[BOARD_NTC_OUTLET1] ||
 	    status->sensors.ntc_short[BOARD_NTC_OUTLET2]) {
 		heat_control_stop();
 		return FAULT_SENSOR_NTC_SHORT;
@@ -369,26 +711,28 @@ fault_code_t heat_control_keep_warm_step(const telemetry_status_t *status)
 
 	kettle_temp = status->sensors.ntc_deci_c[BOARD_NTC_KETTLE];
 	outlet_protect_temp = status->sensors.ntc_deci_c[BOARD_NTC_OUTLET2];
-	if (outlet_protect_temp >= APP_OUTLET1_OVER_TEMP_FAULT_DECI_C) {
+	if ((status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C) ||
+	    (outlet_protect_temp >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C)) {
 		heat_control_stop();
 		return FAULT_OVER_TEMP;
 	}
 
 	error_deci_c = APP_KEEP_WARM_TARGET_DECI_C - kettle_temp;
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
 	phase_changed = heat_ctx.diag.phase != HEAT_CONTROL_PHASE_PA5_KEEP_WARM;
-	heat_control_prepare_phase_locked(HEAT_CONTROL_PHASE_PA5_KEEP_WARM);
+	heat_control_prepare_phase(HEAT_CONTROL_PHASE_PA5_KEEP_WARM);
 	heat_ctx.diag.measured_temp_deci_c = kettle_temp;
 	heat_ctx.diag.target_temp_deci_c = APP_KEEP_WARM_TARGET_DECI_C;
 	heat_ctx.diag.error_deci_c = error_deci_c;
 	heat_ctx.diag.i_term_raw = 0;
 	heat_ctx.diag.d_term_raw = 0;
+	heat_ctx.diag.output_delay_us = APP_KEEP_WARM_TARGET_DECI_C;
 
-	if (error_deci_c <= 0) {
-		heat_control_publish_idle_diag_locked(HEAT_CONTROL_PHASE_PA5_KEEP_WARM,
-					      kettle_temp, APP_KEEP_WARM_TARGET_DECI_C,
-					      error_deci_c);
-		xSemaphoreGive(heat_ctx.lock);
+	if ((error_deci_c <= 0) ||
+	    (!heat_ctx.diag.enabled && (error_deci_c < APP_KEEP_WARM_HYSTERESIS_DECI_C))) {
+		heat_ctx.diag.enabled = false;
+		heat_ctx.diag.saturated = false;
+		heat_ctx.diag.p_term_raw = 0;
+		heat_ctx.diag.output_permille = 0U;
 		if (phase_changed) {
 			LOG_INF("keep warm active: PA5=%d target=%d output=0 permille",
 				(int)kettle_temp, APP_KEEP_WARM_TARGET_DECI_C);
@@ -410,9 +754,6 @@ fault_code_t heat_control_keep_warm_step(const telemetry_status_t *status)
 	output_permille = (uint16_t)output_raw;
 	heat_ctx.diag.enabled = output_permille > 0U;
 	heat_ctx.diag.output_permille = output_permille;
-	heat_ctx.diag.output_delay_us =
-		(output_permille == 0U) ? TRIAC_MAX_DELAY_US : 0U;
-	xSemaphoreGive(heat_ctx.lock);
 	if (phase_changed) {
 		LOG_INF("keep warm active: PA5=%d target=%d output=%u permille",
 			(int)kettle_temp, APP_KEEP_WARM_TARGET_DECI_C, output_permille);
@@ -429,10 +770,8 @@ fault_code_t heat_control_keep_warm_step(const telemetry_status_t *status)
 
 int heat_control_stop(void)
 {
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
-	heat_control_reset_locked();
+	heat_control_reset_all();
 	heat_ctx.pa5_heat_limited = false;
-	xSemaphoreGive(heat_ctx.lock);
 	return triac_control_stop();
 }
 
@@ -446,13 +785,11 @@ int heat_control_manual_set(uint16_t output_permille)
 		return heat_control_manual_stop();
 	}
 
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
 	memset(&heat_ctx.diag, 0, sizeof(heat_ctx.diag));
 	heat_ctx.diag.enabled = true;
 	heat_ctx.diag.phase = HEAT_CONTROL_PHASE_IDLE;
 	heat_ctx.diag.output_permille = output_permille;
 	heat_ctx.diag.output_delay_us = 0U;
-	xSemaphoreGive(heat_ctx.lock);
 
 	triac_control_set_output_permille(output_permille);
 	return triac_control_set_enabled(true);
@@ -469,15 +806,14 @@ int heat_control_set_pid(const pid_params_t *pid)
 		return -EINVAL;
 	}
 
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
 	heat_ctx.outlet_pid = *pid;
-	if (heat_ctx.diag.phase == HEAT_CONTROL_PHASE_PB11_OUTLET) {
-		heat_control_reset_pid_terms_locked();
-	}
-	xSemaphoreGive(heat_ctx.lock);
+	int32_t limit_raw = pid->integral_limit_permille * 1000;
+	heat_ctx.outer_i_raw = clamp_i32(heat_ctx.outer_i_raw, -limit_raw, limit_raw);
+	heat_ctx.outer_d_filt_raw = 0;
 
-	LOG_INF("outlet pid updated kp=%d ki=%d kd=%d i_limit=%d",
-		(int)pid->kp_milli, (int)pid->ki_milli, (int)pid->kd_milli, (int)pid->integral_limit_permille);
+	LOG_INF("cascade outer pid updated kp=%d ki=%d kd=%d i_limit=%d",
+		(int)pid->kp_milli, (int)pid->ki_milli, (int)pid->kd_milli,
+		(int)pid->integral_limit_permille);
 	return 0;
 }
 
@@ -486,10 +822,7 @@ void heat_control_get_pid(pid_params_t *pid)
 	if (pid == NULL) {
 		return;
 	}
-
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
 	*pid = heat_ctx.outlet_pid;
-	xSemaphoreGive(heat_ctx.lock);
 }
 
 int heat_control_set_preheat_pid(const pid_params_t *pid)
@@ -498,12 +831,14 @@ int heat_control_set_preheat_pid(const pid_params_t *pid)
 		return -EINVAL;
 	}
 
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
-	heat_ctx.preheat_pid = *pid;
-	xSemaphoreGive(heat_ctx.lock);
+	heat_ctx.inner_pid = *pid;
+	int32_t limit_raw = pid->integral_limit_permille * 1000;
+	heat_ctx.inner_i_raw = clamp_i32(heat_ctx.inner_i_raw, -limit_raw, limit_raw);
+	heat_ctx.inner_d_filt_raw = 0;
 
-	LOG_INF("legacy preheat pid updated (not used by heat control) kp=%d ki=%d kd=%d i_limit=%d",
-		(int)pid->kp_milli, (int)pid->ki_milli, (int)pid->kd_milli, (int)pid->integral_limit_permille);
+	LOG_INF("cascade inner pot pid updated kp=%d ki=%d kd=%d i_limit=%d",
+		(int)pid->kp_milli, (int)pid->ki_milli, (int)pid->kd_milli,
+		(int)pid->integral_limit_permille);
 	return 0;
 }
 
@@ -512,10 +847,7 @@ void heat_control_get_preheat_pid(pid_params_t *pid)
 	if (pid == NULL) {
 		return;
 	}
-
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
-	*pid = heat_ctx.preheat_pid;
-	xSemaphoreGive(heat_ctx.lock);
+	*pid = heat_ctx.inner_pid;
 }
 
 void heat_control_get_diag(heat_control_diag_t *diag)
@@ -523,8 +855,5 @@ void heat_control_get_diag(heat_control_diag_t *diag)
 	if (diag == NULL) {
 		return;
 	}
-
-	xSemaphoreTake(heat_ctx.lock, portMAX_DELAY);
 	*diag = heat_ctx.diag;
-	xSemaphoreGive(heat_ctx.lock);
 }

@@ -24,6 +24,7 @@ def main():
     cases = {
         'boot/test_boot_update.c': common + ['boot/update.c'],
         'debug/test_debug_service.c': common + ['protocols/host/host_protocol.c', 'src/state_machine/treatment_sm.c', 'services/storage/settings_defaults.c'],
+        'heat/test_heat_control.c': [],
         'safety/test_safety_recovery.c': ['src/state_machine/treatment_sm.c'],
         'mist/test_mist_water_filter.c': [],
         'mist/test_mist_service.c': ['protocols/mist/mist_commands.c'],
@@ -37,7 +38,7 @@ def main():
     environment['PATH'] = str(Path(cc).resolve().parent) + os.pathsep + environment.get('PATH', '')
     for test, sources in cases.items():
         executable = output / (Path(test).stem + ('.exe' if os.name == 'nt' else ''))
-        extra_includes = ['-Itests/fakes'] if test.startswith(('mist/', 'safety/', 'debug/')) else []
+        extra_includes = ['-Itests/fakes'] if test.startswith(('mist/', 'safety/', 'debug/', 'heat/')) else []
         subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *extra_includes, '-I.', '-Iinclude',
                         'tests/' + test, *sources, '-o', str(executable)], cwd=ROOT, env=environment, check=True)
         subprocess.run([str(executable)], cwd=ROOT, env=environment, check=True)

@@ -13,18 +13,19 @@
 }
 .wb-chart button {
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   border: 1px solid #e3e9ef;
   background: white;
-  color: #51657a;
-  border-radius: 6px;
-  padding: 6px 9px;
+  color: #465b70;
+  border-radius: 7px;
+  padding: 6px 11px;
   cursor: pointer;
 }
 .wb-chart-presets,
 .wb-chart-actions {
   display: flex;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .wb-chart button.selected {
   background: #eaf3ff;
@@ -39,31 +40,32 @@
 .wb-chart-legend button {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 146px;
+  gap: 8px;
+  min-width: 156px;
   text-align: left;
 }
 .wb-chart-legend i {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
 }
 .wb-chart-legend strong {
   margin-left: auto;
-  font-size: 12px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 .wb-chart-legend small {
   font-weight: 400;
   margin-left: 4px;
-  color: #8b9bac;
+  color: #7c8fa2;
+  font-size: 12px;
 }
 .wb-chart-legend .hidden-series {
-  opacity: 0.4;
+  opacity: 0.42;
 }
 .wb-chart-plot {
   position: relative;
-  min-height: 300px;
+  min-height: 220px;
   flex: 1;
 }
 .wb-chart canvas {
@@ -89,26 +91,27 @@
   color: #b7cadb;
 }
 .wb-chart-empty small {
-  font-size: 12px;
+  font-size: 13px;
 }
 .wb-chart-cursor {
   position: absolute;
   top: 8px;
   left: 80px;
-  background: #ffffffdd;
-  border: 1px solid #e3e9ef;
-  border-radius: 5px;
-  padding: 5px 10px;
-  font-size: 11px;
+  background: #ffffffeb;
+  border: 1px solid #d7e2ec;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
   pointer-events: none;
-  color: #526a81;
+  color: #3f576f;
 }
 .wb-chart-footer {
   display: flex;
   justify-content: space-between;
-  gap: 10px;
-  font-size: 10px;
-  color: #98a6b5;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: #7d90a3;
 }
 .wb-chart-footer .live {
   color: #3c9c88;

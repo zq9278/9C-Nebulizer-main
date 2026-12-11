@@ -103,7 +103,7 @@ static void host_comm_service_parser_cb(const struct frame_codec_frame *frame, v
 
 	if (evt.data.host_cmd.command_id == HOST_CMD_HEARTBEAT) {
 		app_context_heartbeat_touch();
-		host_comm_service_send_ack(evt.data.host_cmd.frame_id, HOST_CMD_HEARTBEAT, true, 0U);
+		(void)host_comm_service_send_ack(evt.data.host_cmd.frame_id, HOST_CMD_HEARTBEAT, true, 0U);
 		return;
 	}
 
@@ -134,23 +134,31 @@ int host_comm_service_init(void)
 	return host_comm_tx_init();
 }
 
-int host_comm_service_process_rx(TickType_t timeout)
+int host_comm_service_process_rx(void)
 {
 	uint8_t buf[64];
 	size_t rd;
-
-	if (uart_port_wait_rx(&host_uart_port, timeout) != 0) {
-		return -EAGAIN;
-	}
+	bool got_data = false;
 
 	do {
 		rd = uart_port_read(&host_uart_port, buf, sizeof(buf));
 		if (rd > 0U) {
+			got_data = true;
 			ring_frame_parser_feed(&host_parser, buf, rd);
 		}
 	} while (rd > 0U);
 
-	return 0;
+	return got_data ? 0 : -EAGAIN;
+}
+
+bool host_comm_service_rx_pending(void)
+{
+	return uart_port_rx_available(&host_uart_port) > 0U;
+}
+
+bool host_comm_service_tx_busy(void)
+{
+	return uart_port_tx_busy(&host_uart_port);
 }
 
 int host_comm_service_send_ack(uint16_t frame_id, uint8_t cmd_id, bool ok, uint8_t error)
@@ -285,5 +293,5 @@ int host_comm_service_send_treatment_event(uint8_t event_id,
 
 int host_comm_service_send_raw(const uint8_t *data, size_t len)
 {
-	return uart_port_send(&host_uart_port, data, len, pdMS_TO_TICKS(100));
+	return uart_port_send_async(&host_uart_port, data, len);
 }

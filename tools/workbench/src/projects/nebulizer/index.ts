@@ -31,6 +31,7 @@ export interface Snapshot {
     adc: number[];
     sample_ms: number;
     phase: number;
+    pot_target?: number;
     heat_output: number;
     fan_output: number;
     fan_base: number;
@@ -56,6 +57,7 @@ export interface Snapshot {
 export const project = {
   id: "nebulizer",
   name: "9C Nebulizer",
+  studio: "Nebulizer Studio",
   subtitle: "雾化器调试工作台",
   chip: "STM32G070CBT6",
   version: "1.0.0",
@@ -73,7 +75,20 @@ export const states = [
   "预热中",
   "保温中",
 ];
-export const phases = ["待机", "PB11 全功率", "PB11 出口 PID", "PA5 保温"];
+export const phases = [
+  "待机",
+  "串级预热 (PA5 锅壁预充)",
+  "串级控温 (PB11→PA5 锅壁)",
+  "PA5 锅壁保温",
+];
+export const levelLabels = ["关闭", "低档", "中档", "高档"];
+export const treatmentEvents: Record<number, string> = {
+  1: "预热开始",
+  2: "正式治疗开始",
+  3: "治疗完成",
+  4: "保温开始",
+  5: "保温结束",
+};
 export const faults = [
   "正常",
   "初始化失败",
@@ -94,17 +109,51 @@ export const faults = [
   "出口过温",
   "锅体过温",
 ];
+export function faultLabel(code: number): string {
+  return faults[code] ?? `故障 ${code}`;
+}
+export function mistFaultLabel(code: number): string {
+  if (code === 0) return "正常";
+  if (code === 9) return "缺水";
+  return `故障 0x${code.toString(16).toUpperCase().padStart(2, "0")}`;
+}
+export function formatDeviceEvent(data: {
+  type?: number;
+  code?: number;
+  uptime_ms?: number;
+}): string {
+  const code = Number(data.code ?? 0);
+  const timeSuffix =
+    data.uptime_ms !== undefined
+      ? ` @ ${(data.uptime_ms / 1000).toFixed(1)} s`
+      : "";
+  if (data.type === 1) {
+    const label = treatmentEvents[code] ?? `代码 ${code}`;
+    return `治疗事件 · ${label}${timeSuffix}`;
+  }
+  if (data.type === 2) {
+    return `故障事件 · ${faultLabel(code)} (${code})${timeSuffix}`;
+  }
+  if (data.type === 3) {
+    return `调试会话 · 释放控制权${timeSuffix}`;
+  }
+  return `设备事件 · 类型 ${data.type ?? 0} 代码 ${code}${timeSuffix}`;
+}
+export function isActiveSessionState(state: number): boolean {
+  return state === 4 || state === 5 || state === 6 || state === 9;
+}
 export const channels: Channel[] = [
   { id: "outlet", label: "PB11 · 出口温度", unit: "°C", color: "#3478ed" },
-  { id: "kettle", label: "PA5 · 锅体温度", unit: "°C", color: "#ed9c46" },
-  { id: "legacy", label: "PB10 · 旧反馈", unit: "°C", color: "#a88bdd" },
+  { id: "kettle", label: "PA5 · 锅壁温度(加热源)", unit: "°C", color: "#ed9c46" },
+  { id: "legacy", label: "PB10 · 锅底温度", unit: "°C", color: "#a88bdd" },
   { id: "protection", label: "PB12 · 保护温度", unit: "°C", color: "#57b6bb" },
   { id: "target", label: "出口目标", unit: "°C", color: "#ed7081" },
+  { id: "potTarget", label: "PA5 · 锅壁目标", unit: "°C", color: "#d95f02" },
   { id: "heat", label: "加热输出", unit: "%", color: "#e1af32" },
   { id: "fan", label: "风机输出", unit: "%", color: "#48a58e" },
   { id: "error", label: "出口误差", unit: "°C", color: "#8292a7" },
   { id: "fanError", label: "风机误差", unit: "°C", color: "#7187cb" },
-  { id: "heatI", label: "加热积分", unit: "%", color: "#bb7c69" },
+  { id: "heatI", label: "外环锅温积分", unit: "°C", color: "#bb7c69" },
   { id: "fanI", label: "风机积分", unit: "%", color: "#7fa1aa" },
 ];
 export function toSample(s: Snapshot): Sample {
@@ -117,6 +166,7 @@ export function toSample(s: Snapshot): Sample {
       protection: r.temperatures[2] / 10,
       kettle: r.temperatures[3] / 10,
       target: r.heat_target / 10,
+      potTarget: (r.pot_target ?? 0) / 10,
       heat: r.heat_output / 10,
       fan: r.fan_output,
       error: r.heat_error / 10,
@@ -142,43 +192,49 @@ export const defaultParams: Params = {
   air_level: 2,
   mist_level: 2,
   keep_warm_enabled: false,
-  kp: 9,
-  ki: 0,
-  kd: 0,
-  i_limit_permille: 400,
-  fan_kp: 20,
+  kp: 2.5,
+  ki: 0.12,
+  kd: 3.5,
+  i_limit_permille: 180,
+  fan_kp: 4,
   fan_ki: 0,
   fan_kd: 0,
   fan_i_limit_permille: 50,
-  preheat_kp: 1,
-  preheat_ki: 0,
+  preheat_kp: 8,
+  preheat_ki: 0.15,
   preheat_kd: 0,
-  preheat_i_limit_permille: 0,
+  preheat_i_limit_permille: 350,
 };
 export const pidGroups = [
   {
     id: "heat",
-    title: "出口加热 PID",
+    badge: "OUTER",
+    title: "外环 · 出口控温 PID",
     prefix: "",
     cmd: 0x29,
     max: [120, 10, 5, 1000],
-    hint: "PB11 反馈 · PID 周期 2 秒 · 输出上限 20%",
-  },
-  {
-    id: "fan",
-    title: "风机 PID",
-    prefix: "fan_",
-    cmd: 0x32,
-    max: [20, 5, 5, 100],
-    hint: "PB11 超温增速 · 基础档位之外最多增加 10%",
+    limitUnit: "0.1°C",
+    hint: "PB11 出口反馈 → 动态修正 PA5 锅壁目标 · 2s 周期 · 测量值微分 · 连续抗饱和",
   },
   {
     id: "preheat",
-    title: "旧预热 PID",
+    badge: "INNER",
+    title: "内环 · 锅壁控温 PID",
     prefix: "preheat_",
     cmd: 0x34,
     max: [120, 10, 5, 1000],
-    hint: "仅兼容保存，不参与当前加热控制",
+    limitUnit: "‰",
+    hint: "PA5 锅壁（加热源）反馈 → 驱动 TRIAC 功率 · 200ms 快环 · 预热与热疗共用",
+  },
+  {
+    id: "fan",
+    badge: "FAN",
+    title: "风机辅助降温 PID",
+    prefix: "fan_",
+    cmd: 0x32,
+    max: [20, 5, 5, 100],
+    limitUnit: "‰",
+    hint: "PB11 超目标 +1.5°C 且加热归零后启用 · 基础风速外最多增速 10%",
   },
 ] as const;
 export function paramsFrom(s: Snapshot): Params {
@@ -212,7 +268,19 @@ export const cmd = (command: number, payload: number[] = []): Command => ({
   payload,
 });
 export const u16 = (value: number) => [value & 255, (value >> 8) & 255];
-export function configCommands(p: Params) {
+export function configCommands(
+  p: Params,
+  options?: { activeSession?: boolean },
+) {
+  if (options?.activeSession) {
+    return [
+      cmd(0x11, u16(p.target_temp_deci_c)),
+      cmd(0x12, u16(p.duration_min)),
+      cmd(0x13, [p.air_level]),
+      cmd(0x14, [p.mist_level]),
+      cmd(0x15, [Number(p.keep_warm_enabled)]),
+    ];
+  }
   return [
     cmd(0x15, [0]),
     cmd(0x10, [p.mode]),

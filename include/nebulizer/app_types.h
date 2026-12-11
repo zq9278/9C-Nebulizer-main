@@ -31,6 +31,7 @@ typedef enum {
 	AIR_LEVEL_LOW,
 	AIR_LEVEL_MID,
 	AIR_LEVEL_HIGH,
+	AIR_LEVEL_MAX, /* 仅维护模式可用：100% 满速强冷散热 */
 } air_level_t;
 
 typedef enum {

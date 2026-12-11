@@ -17,6 +17,9 @@ const methods = new Set([
   "validate-params",
   "inspect-factory",
   "inspect-update",
+  "inspect-mist",
+  "mist",
+  "verify-mist",
   "factory",
   "update",
   "cancel",
@@ -31,17 +34,19 @@ app.whenReady().then(() => {
     root: path.join(__dirname, ".."),
   });
   window = new BrowserWindow({
-    width: 1530,
-    height: 1010,
-    minWidth: 1100,
-    minHeight: 760,
-    title: "Nebulizer Workbench",
+    width: 1280,
+    height: 820,
+    minWidth: 760,
+    minHeight: 540,
+    title: "Nebulizer Studio",
+    icon: path.join(__dirname, "nebulizer.png"),
     backgroundColor: "#f5f7fa",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -53,8 +58,41 @@ app.whenReady().then(() => {
     if (!window.isDestroyed())
       window.webContents.send("workbench:event", { name, data });
   });
-  ipcMain.handle("workbench:request", (event, method, params) => {
+  ipcMain.handle("workbench:request", async (event, method, params) => {
     checkSender(event);
+    if (
+      method === "bundled-mist" ||
+      method === "bundled-factory" ||
+      method === "bundled-update" ||
+      method === "bundled-elf"
+    ) {
+      const files = {
+        "bundled-factory": {
+          name: "nebulizer_factory.hex",
+          devDir: "../../../build/upgrade-release",
+        },
+        "bundled-update": {
+          name: "nebulizer.nfu",
+          devDir: "../../../build/upgrade-release",
+        },
+        "bundled-elf": {
+          name: "nebulizer.elf",
+          devDir: "../../../build/upgrade-release",
+        },
+        "bundled-mist": {
+          name: "9C-Nebulizer-mist.hex",
+          devDir: "../../../../9C-Nebulizer-mist/build/Release",
+        },
+      };
+      const entry = files[method];
+      const file = app.isPackaged
+        ? path.join(path.dirname(process.execPath), "firmware", entry.name)
+        : path.resolve(__dirname, entry.devDir, entry.name);
+      await fs.access(file).catch(() => {
+        throw Error(`找不到随包固件 ${entry.name}，请手动选择或先构建固件`);
+      });
+      return file;
+    }
     if (!methods.has(method)) throw Error("不允许的方法");
     if (JSON.stringify(params || {}).length > 1024 * 1024)
       throw Error("请求过大");
@@ -80,8 +118,13 @@ app.whenReady().then(() => {
     checkSender(event);
     if (typeof content !== "string" || content.length > 200 * 1024 * 1024)
       throw Error("导出内容过大");
+    const base = path.basename(String(name));
+    const ext = path.extname(base).slice(1).toLowerCase();
     const r = await dialog.showSaveDialog(window, {
-      defaultPath: path.basename(String(name)),
+      defaultPath: base,
+      filters: ext
+        ? [{ name: ext.toUpperCase(), extensions: [ext] }]
+        : undefined,
     });
     if (r.canceled) return null;
     await fs.writeFile(r.filePath, content, "utf8");
@@ -89,7 +132,7 @@ app.whenReady().then(() => {
   });
   ipcMain.handle("workbench:read", async (event, file) => {
     checkSender(event);
-    if (typeof file !== "string" || !file.endsWith(".json"))
+    if (typeof file !== "string" || !file.toLowerCase().endsWith(".json"))
       throw Error("仅支持读取 JSON 参数");
     if ((await fs.stat(file)).size > 1024 * 1024) throw Error("参数文件过大");
     return fs.readFile(file, "utf8");
@@ -100,6 +143,7 @@ app.whenReady().then(() => {
       if (record) throw Error("正在记录");
       const r = await dialog.showSaveDialog(window, {
         defaultPath: "nebulizer-recording.csv",
+        filters: [{ name: "CSV", extensions: ["csv"] }],
       });
       if (r.canceled) return null;
       record = await fs.open(r.filePath, "w");
@@ -130,17 +174,17 @@ app.whenReady().then(() => {
   window.on("close", (event) => {
     if (allowClose) return;
     event.preventDefault();
-    if (bridge.busy) {
-      dialog.showMessageBox(window, {
-        type: "info",
-        message: "设备安装作业进行中，请等待完成；串口升级可以在升级页面取消。",
-      });
-      return;
-    }
+    if (bridge.busy) bridge.request("cancel").catch(() => {});
     window.webContents.send("workbench:event", { name: "closing", data: null });
-    bridge.close().finally(async () => {
+    const close = async () => {
       await recordQueue.catch(() => {});
-      if (record) await record.close();
+      if (record) await record.close().catch(() => {});
+    };
+    Promise.race([
+      Promise.allSettled([bridge.close(), close()]),
+      new Promise((resolve) => setTimeout(resolve, 1200)),
+    ]).finally(() => {
+      bridge.kill();
       allowClose = true;
       window.close();
     });

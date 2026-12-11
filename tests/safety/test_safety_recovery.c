@@ -139,12 +139,62 @@ static void test_qualified_water_pauses_and_resumes(void)
     assert(current.remaining_sec==123);
 }
 
+static void test_keep_warm_and_done_safety_fixes(void)
+{
+    /* 1. Stopping from low-water PAUSED into KEEP_WARM must clear the auto-resume latch. */
+    reset();
+    current.mist.low_water = true;
+    assert(safety_service_poll().pause_requested);
+    current.state = TREATMENT_STATE_KEEP_WARM;
+    current.mist.low_water = false;
+    (void)safety_service_poll();
+    /* Starting a later run and manually pausing must NOT auto-resume. */
+    current.state = TREATMENT_STATE_PAUSED;
+    assert(!safety_service_poll().resume_requested);
+
+    /* 2. Low water while in READY must NOT arm auto-resume for a future manual pause. */
+    reset();
+    current.state = TREATMENT_STATE_READY;
+    current.mist.low_water = true;
+    (void)safety_service_poll();
+    current.mist.low_water = false;
+    current.state = TREATMENT_STATE_PAUSED;
+    assert(!safety_service_poll().resume_requested);
+
+    /* 3. Over-temp & NTC open protection must remain active in DONE (maintenance allowed in DONE). */
+    reset();
+    current.state = TREATMENT_STATE_DONE;
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] = APP_OUTLET1_OVER_TEMP_FAULT_DECI_C;
+    assert(safety_service_poll().fault == FAULT_OVER_TEMP);
+
+    /* 4. If APP_EVT_FAULT was dropped (fault set, state not yet FAULT), poll must retry reporting it. */
+    assert(current.fault == FAULT_OVER_TEMP && current.state == TREATMENT_STATE_DONE);
+    assert(safety_service_poll().fault == FAULT_OVER_TEMP);
+    current.state = TREATMENT_STATE_FAULT;
+    assert(safety_service_poll().fault == FAULT_NONE);
+
+    /* 5. Dual-outlet protection: PB11 (OUTLET1) over-temp also raises FAULT_OVER_TEMP when PB12 is cool. */
+    reset();
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = APP_OUTLET_OVER_TEMP_FAULT_DECI_C;
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] = 320;
+    assert(safety_service_poll().fault == FAULT_OVER_TEMP);
+
+    /* 6. Transient mist UART failures below threshold do not fault; reaching threshold raises offline fault. */
+    reset();
+    current.mist.online = false;
+    current.mist.consecutive_failures = APP_MIST_OFFLINE_FAILURE_THRESHOLD - 1U;
+    assert(safety_service_poll().fault == FAULT_NONE);
+    current.mist.consecutive_failures = APP_MIST_OFFLINE_FAILURE_THRESHOLD;
+    assert(safety_service_poll().fault == FAULT_MIST_BOARD_OFFLINE);
+}
+
 int main(void)
 {
     test_qualified_water_pauses_and_resumes();
     test_refill_retries_and_keeps_time();
     test_cover_and_low_water_together();
     test_cover_alone_requires_manual_resume();
-    puts("test_safety_recovery: PASS (refill auto-resume, cover manual-resume, debounce, interlocks)");
+    test_keep_warm_and_done_safety_fixes();
+    puts("test_safety_recovery: PASS (refill auto-resume, cover manual-resume, debounce, DONE/KEEP_WARM interlocks)");
     return 0;
 }

@@ -8,13 +8,13 @@
 #include <drivers_app/adc/ntc_table.h>
 #include <drivers_app/gpio/input_gpio.h>
 #include <platform/board_devices.h>
-#include <services/sensors/gx1832_service.h>
-#include <services/sensors/sensor_snapshot.h>
 #include <platform/runtime.h>
 #include <platform/log.h>
 
 static const struct board_resources *res;
 static uint16_t ntc_filtered[BOARD_NTC_COUNT];
+static bool ntc_filter_valid[BOARD_NTC_COUNT];
+static uint32_t sample_sequence;
 
 int sensor_service_init(void)
 {
@@ -24,6 +24,10 @@ int sensor_service_init(void)
 	if (res == NULL) {
 		return -ENODEV;
 	}
+
+	memset(ntc_filtered, 0, sizeof(ntc_filtered));
+	memset(ntc_filter_valid, 0, sizeof(ntc_filter_valid));
+	sample_sequence = 0U;
 
 	ret = input_gpio_init(&res->liquid_level, 0U);
 	if (ret != 0) {
@@ -65,16 +69,20 @@ int sensor_service_init(void)
 			(unsigned int)(last->resistance_deciohms / 10U));
 	}
 
-	return sensor_snapshot_init();
+	return 0;
 }
 
-static uint16_t sensor_service_filter(uint16_t prev, uint16_t raw)
+static uint16_t sensor_service_filter(size_t idx, uint16_t raw)
 {
-	if (prev == 0U) {
+	if (!ntc_filter_valid[idx]) {
+		ntc_filter_valid[idx] = true;
+		ntc_filtered[idx] = raw;
 		return raw;
 	}
 
-	return (uint16_t)(((uint32_t)prev * 3U + raw) / 4U);
+	/* +2 实现四舍五入，避免整数截断导致滤波值长期偏低 1~3 LSB。 */
+	ntc_filtered[idx] = (uint16_t)(((uint32_t)ntc_filtered[idx] * 3U + raw + 2U) / 4U);
+	return ntc_filtered[idx];
 }
 
 int sensor_service_sample(sensor_snapshot_t *snapshot)
@@ -93,16 +101,17 @@ int sensor_service_sample(sensor_snapshot_t *snapshot)
 
 	memset(snapshot, 0, sizeof(*snapshot));
 	snapshot->sample_uptime_ms = runtime_now_ms();
-	snapshot->sequence = snapshot->sample_uptime_ms;
+	snapshot->sequence = ++sample_sequence;
 	snapshot->ntc_raw_max = sample.raw_max;
 
 	for (size_t i = 0; i < BOARD_NTC_COUNT; ++i) {
 		struct ntc_convert_result converted;
+		uint16_t filtered;
 
 		snapshot->ntc_raw[i] = sample.raw[i];
-		ntc_filtered[i] = sensor_service_filter(ntc_filtered[i], sample.raw[i]);
+		filtered = sensor_service_filter(i, sample.raw[i]);
 		converted = ntc_convert_from_raw_for_channel((enum board_ntc_id)i,
-			ntc_filtered[i], sample.raw_max, 10000U);
+			filtered, sample.raw_max, 10000U);
 		snapshot->ntc_deci_c[i] = converted.temp_deci_c;
 
 		if (board_ntc_is_enabled((enum board_ntc_id)i)) {
@@ -119,6 +128,5 @@ int sensor_service_sample(sensor_snapshot_t *snapshot)
 	/* PA12/HALL2 is temporarily unused during bring-up. */
 	input_gpio_read(&res->gx1832, &snapshot->gx1832_active);
 
-	sensor_snapshot_publish(snapshot);
 	return 0;
 }

@@ -19,7 +19,7 @@ python -m pyocd pack install stm32g070cbtx
 
 `run_debug_host.ps1` 现在默认启动 Electron；也可运行 `run_electron_host.ps1`。
 首次启动自动 `npm ci`，随后检查 TypeScript 并构建界面。
-原 PyQt 调试界面保留为 `tools/run_pyqt_debug_host.ps1`。
+旧 PyQt 界面已移除，硬件后台使用 `tools/device_io/` 的无界面协议和传输模块。
 不要同时用两个上位机连接同一探针或串口。
 
 手动启动：
@@ -49,7 +49,7 @@ npm start
 
 观察模式不发送业务修改；SWD 连接仍不暂停/复位。工厂烧录是单独的明确安装操作。
 串口接管后发送心跳；串口释放会关闭维护和保温、暂停治疗并断开串口。
-SWD 释放继续使用固件调试租约。安装与连接互斥；安装前需要操作者确认实际输出已停止。
+SWD 释放继续使用固件调试租约。安装与连接互斥。主控工厂烧录前先停止实际输出，点击烧录即确认覆盖 Boot 和 App，回读校验成功后默认复位。其他安装入口保留各自的确认勾选。
 安装不自动重试整次作业，未知结果不当作成功；工厂烧录不支持强行中止。
 
 保温两小时计时由硬件服务执行，不依赖当前显示的页面；断开后计时清除。
@@ -129,17 +129,30 @@ node tests/packaged.cjs
 
 ## Windows 发布包
 
+### 雾化 PCBA 烧录
+
+左侧 **雾化 PCBA 烧录** 单独使用 STM32G030F6P6，Flash 范围为 `0x08000000–0x08007FFF`（32 KiB）。选用随包固件或 `9C-Nebulizer-mist` 工程生成的独立 Intel HEX。镜像检查显示有效字节数和完整 32 KiB 的 SHA256，HEX 空白区按 `FF` 计算。
+
+1. 停止治疗并断开雾化功率级供电，保留 MCU 调试供电。把探针接到雾化驱动板的 SWDIO（PA13）、SWCLK（PA14）、GND 与参考电压。
+2. 在 **雾化 PCBA 烧录** 页的「烧录探针」区域刷新并选中 DAPLink 或 J-Link，保持调试会话断开。DAPLink 算法随包提供，J-Link 使用已安装的 SEGGER DLL。
+3. 点击 **使用随包固件**，也可以手动选 HEX。勾选页面上的接线与停机条件，点击 **烧录雾化板** 或 **仅回读校验**。两种操作都暂停 MCU；只有烧录时才写入 Flash，且仅在完整读回通过并勾选后才复位。仅校验不写 Flash、不复位。
+
+开始操作前后台强制核对芯片 DEV_ID、容量及读保护。出现目标不匹配、读保护或读回失败会终止，不解锁、不改 Option Bytes。芯片 ID 和容量只能核对芯片系列与规格，操作前应确认实际接线和 HEX 来源。该入口与主控板烧录、串口升级和调试会话互斥。
+
+普通工作台的 SWD「连接」用于主控调试，探针接在雾化板时会提示板卡不匹配。「雾化 PCBA 烧录」页只保留探针参数与 HEX，执行作业时自动打开探针。
+
 ```powershell
 cd tools/workbench
 npm ci
 npm run dist
 ```
 
-`dist` 完成 TypeScript/Vite 构建、PyInstaller 无 Qt 后台打包和 Electron portable EXE 生成。
+`dist` 构建 Nebulizer Studio、打包无 Qt 后台，将主控工厂 HEX、NFU、匹配 ELF、雾化板 HEX、说明与 SHA256 清单归档。打包前先用主控固件工程生成同一构建的 `build/upgrade-release` 文件。脚本会编译与主控项目并列的 `9C-Nebulizer-mist` 工程的 Release 配置，并通过 `arm-none-eabi-objcopy` 生成 HEX。需要将 CMake、Ninja 和 ARM GNU 工具链加入 PATH。
 需先安装本页依赖和 DFP。DFP 随后台打包，不依赖目标电脑的 pyOCD 缓存。
-产物：`release/Nebulizer-Workbench-1.0.0-x64.exe`。
-`release/win-unpacked/` 为可直接运行的解包目录，也可用于部署检查。
+产物为 `release/NebulizerStudio-win-x64.zip`。完整解压后运行 `NebulizerStudio.exe`。生产分发时将验收后的 ZIP 作为 GitHub Release 附件。
 可执行文件未配置发布签名证书；不会生成密钥或替换已有信任锚。
 
 设备固件仍使用 [Boot + App 工厂 HEX / App 升级包流程](../../docs/FirmwareUpgrade.md)，
 Electron 应用的 EXE 与 MCU 固件包是两类独立产物。
+
+服务器上传沿用 `tools/publish_stm32.ps1`。该脚本签名、上传和核对 STM32 App 包，创建部署是独立操作。创建任务时只选择明确指定的兼容雾化设备，设备端仍要求现场确认和真实 MCU 安全状态。主控板与雾化驱动板各自使用独立的 SWD 烧录入口。

@@ -64,6 +64,19 @@ static void treatment_sm_test_preheat_ready_enters_hot_treatment(void)
 	status.state = TREATMENT_STATE_PREHEATING;
 	assert((treatment_sm_handle_event(status.state, &evt, &status, &accepted)) == (TREATMENT_STATE_RUNNING_HOT));
 	assert(accepted);
+
+	/* Even if dry-air outlet PB11 is still below 30.0C, PA5 >= 65.0C exits preheat and turns mist on. */
+	status = startable_status(TREATMENT_MODE_HOT, 250);
+	status.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = APP_HEAT_PREHEAT_POT_READY_DECI_C;
+	status.state = TREATMENT_STATE_PREHEATING;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_RUNNING_HOT);
+	assert(accepted);
+
+	/* Hot start after keep-warm (PA5 >= 65.0C) enters RUNNING_HOT directly without dry-air stall. */
+	app_event_t start_evt = { .type = APP_EVT_START };
+	status.state = TREATMENT_STATE_READY;
+	assert(treatment_sm_handle_event(status.state, &start_evt, &status, &accepted) == TREATMENT_STATE_RUNNING_HOT);
+	assert(accepted);
 }
 
 static void treatment_sm_test_cold_start_skips_preheat(void)
@@ -78,6 +91,46 @@ static void treatment_sm_test_cold_start_skips_preheat(void)
 
 
 
+static void treatment_sm_test_stop_done_and_fault_invariants(void)
+{
+	bool accepted = false;
+	telemetry_status_t status = startable_status(TREATMENT_MODE_HOT, 350);
+	app_event_t evt;
+
+	/* STOP in FAULT must be rejected; only FAULT_CLEAR exits FAULT. */
+	status.state = TREATMENT_STATE_FAULT;
+	status.fault = FAULT_OVER_TEMP;
+	evt.type = APP_EVT_STOP;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_FAULT);
+	assert(!accepted);
+
+	/* FAULT_CLEAR with keep_warm enters KEEP_WARM. */
+	status.config.keep_warm_enabled = true;
+	evt.type = APP_EVT_FAULT_CLEAR;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_KEEP_WARM);
+	assert(accepted);
+
+	/* STOP from RUNNING_HOT with keep_warm enters KEEP_WARM. */
+	status.fault = FAULT_NONE;
+	status.state = TREATMENT_STATE_RUNNING_HOT;
+	evt.type = APP_EVT_STOP;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_KEEP_WARM);
+	assert(accepted);
+
+	/* TREATMENT_DONE in RUNNING_HOT with keep_warm enters KEEP_WARM; in FAULT/PAUSED rejected. */
+	evt.type = APP_EVT_TREATMENT_DONE;
+	assert(treatment_sm_handle_event(TREATMENT_STATE_RUNNING_HOT, &evt, &status, &accepted) == TREATMENT_STATE_KEEP_WARM);
+	assert(accepted);
+	status.config.keep_warm_enabled = false;
+	assert(treatment_sm_handle_event(TREATMENT_STATE_RUNNING_HOT, &evt, &status, &accepted) == TREATMENT_STATE_DONE);
+	assert(accepted);
+	assert(treatment_sm_handle_event(TREATMENT_STATE_PAUSED, &evt, &status, &accepted) == TREATMENT_STATE_PAUSED);
+	assert(!accepted);
+	status.fault = FAULT_OVER_TEMP;
+	assert(treatment_sm_handle_event(TREATMENT_STATE_FAULT, &evt, &status, &accepted) == TREATMENT_STATE_FAULT);
+	assert(!accepted);
+}
+
 int main(void)
 {
     treatment_sm_test_start_requires_mist_online();
@@ -85,6 +138,7 @@ int main(void)
     treatment_sm_test_hot_start_at_threshold_enters_treatment();
     treatment_sm_test_preheat_ready_enters_hot_treatment();
     treatment_sm_test_cold_start_skips_preheat();
+    treatment_sm_test_stop_done_and_fault_invariants();
     puts("test_treatment_sm: PASS");
     return 0;
 }

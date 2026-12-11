@@ -7,8 +7,6 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1] / 'third_party'
 PACKAGES = [
-    ('FreeRTOS', 'FreeRTOS/FreeRTOS-Kernel', 'V11.2.0',
-     ('include/', 'portable/GCC/ARM_CM0/', 'tasks.c', 'queue.c', 'list.c', 'timers.c', 'event_groups.c', 'stream_buffer.c', 'LICENSE.md')),
     ('CMSIS', 'ARM-software/CMSIS_5', '5.9.0', ('CMSIS/Core/Include/', 'LICENSE.txt')),
     ('STM32G0', 'STMicroelectronics/cmsis-device-g0', 'v1.4.4',
      ('Include/', 'Source/Templates/system_stm32g0xx.c', 'Source/Templates/gcc/startup_stm32g070xx.s', 'LICENSE.md')),

@@ -5,33 +5,40 @@
 
 #include <nebulizer/app_config.h>
 #include <platform/board_devices.h>
+#include <platform/hardware.h>
 #include <protocols/common/crc16_modbus.h>
 #include <services/storage/settings_defaults.h>
-#include <platform/hardware.h>
-#include <platform/hardware.h>
 #include <platform/runtime.h>
 #include <platform/log.h>
 
-#define SETTINGS_BLOB_SIZE 64U
-#define SETTINGS_CRC_OFFSET 62U
-#define SETTINGS_VERSION 1U
+#define SETTINGS_BLOB_SIZE       64U
+#define SETTINGS_CRC_OFFSET      62U
+#define SETTINGS_VERSION_MIN     1U
+#define SETTINGS_VERSION         5U
 
 static const uint8_t settings_magic[4] = { 'N', 'E', 'B', '2' };
-static StackType_t settings_store_stack[APP_STORAGE_STACK_SIZE / sizeof(StackType_t)];
-static StaticTask_t settings_task_storage;
-static TaskHandle_t settings_task;
-static volatile TickType_t save_deadline;
-static volatile bool save_pending;
+
+enum settings_write_state {
+	SETTINGS_WRITE_IDLE = 0,
+	SETTINGS_WRITE_BYTE,
+	SETTINGS_WRITE_WAIT,
+};
 
 static struct {
-	StaticSemaphore_t lock_storage;
-	SemaphoreHandle_t lock;
 	treatment_config_t cached;
 	pid_params_t pid_cached;
 	pid_params_t preheat_pid_cached;
 	pid_params_t fan_pid_cached;
 	const struct board_device *i2c;
 	const struct board_gpio *wp;
+	uint8_t active_blob[SETTINGS_BLOB_SIZE];
+	uint8_t last_committed_blob[SETTINGS_BLOB_SIZE];
+	enum settings_write_state write_state;
+	uint16_t write_offset;
+	uint32_t save_deadline_ms;
+	uint32_t next_byte_ms;
+	bool save_pending;
+	bool last_committed_valid;
 	bool eeprom_ready;
 	bool initialized;
 } store_ctx;
@@ -81,7 +88,7 @@ static void settings_decode_pid(const uint8_t *buf, pid_params_t *pid)
 	pid->integral_limit_permille = settings_get_le32(&buf[12]);
 }
 
-static void settings_encode_locked(uint8_t blob[SETTINGS_BLOB_SIZE])
+static void settings_encode(uint8_t blob[SETTINGS_BLOB_SIZE])
 {
 	memset(blob, 0, SETTINGS_BLOB_SIZE);
 	memcpy(&blob[0], settings_magic, sizeof(settings_magic));
@@ -100,13 +107,21 @@ static void settings_encode_locked(uint8_t blob[SETTINGS_BLOB_SIZE])
 			  crc16_modbus_compute(blob, SETTINGS_CRC_OFFSET));
 }
 
-static bool settings_decode_locked(const uint8_t blob[SETTINGS_BLOB_SIZE])
+static int settings_schedule_save(uint32_t delay_ms)
+{
+	store_ctx.save_deadline_ms = runtime_now_ms() + delay_ms;
+	store_ctx.save_pending = true;
+	return 0;
+}
+
+static bool settings_decode(const uint8_t blob[SETTINGS_BLOB_SIZE])
 {
 	treatment_config_t config;
 	uint16_t expected_crc;
 
 	if ((memcmp(&blob[0], settings_magic, sizeof(settings_magic)) != 0) ||
-	    (blob[4] != SETTINGS_VERSION) || (blob[5] != 56U)) {
+	    (blob[4] < SETTINGS_VERSION_MIN) || (blob[4] > SETTINGS_VERSION) ||
+	    (blob[5] != 56U)) {
 		return false;
 	}
 
@@ -131,9 +146,17 @@ static bool settings_decode_locked(const uint8_t blob[SETTINGS_BLOB_SIZE])
 	}
 
 	store_ctx.cached = config;
-	settings_decode_pid(&blob[14], &store_ctx.pid_cached);
-	settings_decode_pid(&blob[30], &store_ctx.preheat_pid_cached);
-	settings_decode_pid(&blob[46], &store_ctx.fan_pid_cached);
+	if (blob[4] == SETTINGS_VERSION) {
+		settings_decode_pid(&blob[14], &store_ctx.pid_cached);
+		settings_decode_pid(&blob[30], &store_ctx.preheat_pid_cached);
+		settings_decode_pid(&blob[46], &store_ctx.fan_pid_cached);
+	} else {
+		/* 旧版 v1/v2 记录：保留用户治疗参数，将 3 组 PID 迁移为当前实机标定默认值并延迟写回最新版本。 */
+		settings_defaults_get_pid(&store_ctx.pid_cached);
+		settings_defaults_get_preheat_pid(&store_ctx.preheat_pid_cached);
+		settings_defaults_get_fan_pid(&store_ctx.fan_pid_cached);
+		(void)settings_schedule_save(APP_SETTINGS_SAVE_DELAY_MS);
+	}
 	return true;
 }
 
@@ -155,85 +178,95 @@ static int settings_eeprom_read(uint8_t blob[SETTINGS_BLOB_SIZE])
 	size_t address_len = settings_eeprom_address(0U, address);
 
 	return board_i2c_write_read(store_ctx.i2c, APP_SETTINGS_EEPROM_I2C_ADDR,
-			      address, address_len, blob, SETTINGS_BLOB_SIZE);
+				    address, address_len, blob, SETTINGS_BLOB_SIZE);
 }
 
-static int settings_eeprom_write(const uint8_t blob[SETTINGS_BLOB_SIZE])
+/*
+ * 非阻塞 EEPROM 延迟写入状态机：
+ * - 合并 1 秒内的连续参数修改；
+ * - 若内容与已提交记录一致则跳过擦写，降低 EEPROM 磨损；
+ * - 逐字节写入并在 5ms 写周期期间释放主循环，绝不阻塞控制与安全检查。
+ */
+void settings_store_poll(void)
 {
+	uint32_t now_ms;
 	uint8_t tx[3];
-	int ret = 0;
-
-	ret = board_gpio_set(store_ctx.wp, 0);
-	if (ret != 0) {
-		return ret;
-	}
-
-	for (uint16_t offset = 0U; offset < SETTINGS_BLOB_SIZE; ++offset) {
-		size_t address_len = settings_eeprom_address(offset, tx);
-
-		tx[address_len] = blob[offset];
-		ret = board_i2c_write(store_ctx.i2c, tx, address_len + 1U,
-				APP_SETTINGS_EEPROM_I2C_ADDR);
-		if (ret != 0) {
-			break;
-		}
-		vTaskDelay(pdMS_TO_TICKS(APP_SETTINGS_EEPROM_WRITE_CYCLE_MS));
-	}
-
-	(void)board_gpio_set(store_ctx.wp, 1);
-	return ret;
-}
-
-static void settings_store_commit(void)
-{
-	uint8_t blob[SETTINGS_BLOB_SIZE];
 	int ret;
 
-	if (!store_ctx.eeprom_ready) {
-		LOG_WRN("settings remain in RAM: EEPROM is unavailable");
+	if (!store_ctx.initialized) {
 		return;
 	}
 
-	xSemaphoreTake(store_ctx.lock, portMAX_DELAY);
-	settings_encode_locked(blob);
-	xSemaphoreGive(store_ctx.lock);
+	now_ms = runtime_now_ms();
 
-	ret = settings_eeprom_write(blob);
-	if (ret != 0) {
-		LOG_ERR("EEPROM settings write failed: %d", ret);
-		return;
+	switch (store_ctx.write_state) {
+	case SETTINGS_WRITE_IDLE:
+		if (!store_ctx.save_pending ||
+		    ((int32_t)(now_ms - store_ctx.save_deadline_ms) < 0)) {
+			return;
+		}
+		store_ctx.save_pending = false;
+
+		if (!store_ctx.eeprom_ready) {
+			LOG_WRN("settings remain in RAM: EEPROM is unavailable");
+			return;
+		}
+
+		settings_encode(store_ctx.active_blob);
+		if (store_ctx.last_committed_valid &&
+		    (memcmp(store_ctx.active_blob, store_ctx.last_committed_blob,
+			    SETTINGS_BLOB_SIZE) == 0)) {
+			return;
+		}
+
+		ret = board_gpio_set(store_ctx.wp, 0);
+		if (ret != 0) {
+			LOG_ERR("EEPROM WP release failed: %d", ret);
+			return;
+		}
+
+		store_ctx.write_offset = 0U;
+		store_ctx.write_state = SETTINGS_WRITE_BYTE;
+		break;
+
+	case SETTINGS_WRITE_BYTE:
+	{
+		size_t address_len = settings_eeprom_address(store_ctx.write_offset, tx);
+		tx[address_len] = store_ctx.active_blob[store_ctx.write_offset];
+		ret = board_i2c_write(store_ctx.i2c, tx, address_len + 1U,
+				      APP_SETTINGS_EEPROM_I2C_ADDR);
+		if (ret != 0) {
+			(void)board_gpio_set(store_ctx.wp, 1);
+			store_ctx.write_state = SETTINGS_WRITE_IDLE;
+			LOG_ERR("EEPROM settings write failed at %u: %d",
+				(unsigned int)store_ctx.write_offset, ret);
+			return;
+		}
+
+		store_ctx.write_offset++;
+		store_ctx.next_byte_ms = now_ms + APP_SETTINGS_EEPROM_WRITE_CYCLE_MS;
+		store_ctx.write_state = SETTINGS_WRITE_WAIT;
+		break;
 	}
 
-	LOG_INF("settings committed to I2C EEPROM: keep_warm=%u mode=%u",
-		blob[13], blob[6]);
-}
+	case SETTINGS_WRITE_WAIT:
+		if ((int32_t)(now_ms - store_ctx.next_byte_ms) < 0) {
+			return;
+		}
 
-static int settings_schedule_save(TickType_t delay)
-{
-    taskENTER_CRITICAL();
-    save_deadline = xTaskGetTickCount() + delay;
-    save_pending = true;
-    taskEXIT_CRITICAL();
-    xTaskNotifyGive(settings_task);
-    return 0;
-}
+		if (store_ctx.write_offset < SETTINGS_BLOB_SIZE) {
+			store_ctx.write_state = SETTINGS_WRITE_BYTE;
+			return;
+		}
 
-static void settings_task_entry(void *argument)
-{
-    (void)argument;
-    for (;;) {
-        bool commit = false;
-        TickType_t wait = portMAX_DELAY;
-        taskENTER_CRITICAL();
-        if (save_pending) {
-            int32_t remaining = (int32_t)(save_deadline - xTaskGetTickCount());
-            if (remaining <= 0) { save_pending = false; commit = true; }
-            else { wait = (TickType_t)remaining; }
-        }
-        taskEXIT_CRITICAL();
-        if (commit) { settings_store_commit(); continue; }
-        ulTaskNotifyTake(pdTRUE, wait);
-    }
+		(void)board_gpio_set(store_ctx.wp, 1);
+		memcpy(store_ctx.last_committed_blob, store_ctx.active_blob, SETTINGS_BLOB_SIZE);
+		store_ctx.last_committed_valid = true;
+		store_ctx.write_state = SETTINGS_WRITE_IDLE;
+		LOG_INF("settings committed to I2C EEPROM: keep_warm=%u mode=%u",
+			store_ctx.active_blob[13], store_ctx.active_blob[6]);
+		break;
+	}
 }
 
 int settings_store_init(void)
@@ -242,8 +275,7 @@ int settings_store_init(void)
 	uint8_t blob[SETTINGS_BLOB_SIZE];
 	int ret;
 
-	store_ctx.lock = xSemaphoreCreateMutexStatic(&store_ctx.lock_storage);
-	configASSERT(store_ctx.lock != NULL);
+	memset(&store_ctx, 0, sizeof(store_ctx));
 	settings_defaults_get(&store_ctx.cached);
 	settings_defaults_get_pid(&store_ctx.pid_cached);
 	settings_defaults_get_preheat_pid(&store_ctx.preheat_pid_cached);
@@ -253,8 +285,6 @@ int settings_store_init(void)
 	store_ctx.eeprom_ready = board_device_ready(store_ctx.i2c) &&
 				 board_gpio_ready(store_ctx.wp);
 	store_ctx.initialized = true;
-	settings_task = xTaskCreateStatic(settings_task_entry, "Settings", ARRAY_SIZE(settings_store_stack), NULL, 1, settings_store_stack, &settings_task_storage);
-	configASSERT(settings_task != NULL);
 
 	if (!store_ctx.eeprom_ready) {
 		LOG_WRN("I2C EEPROM unavailable, using default RAM settings");
@@ -274,15 +304,15 @@ int settings_store_init(void)
 		return 0;
 	}
 
-	xSemaphoreTake(store_ctx.lock, portMAX_DELAY);
-	if (!settings_decode_locked(blob)) {
+	if (!settings_decode(blob)) {
 		LOG_WRN("EEPROM settings record invalid; using defaults");
 	} else {
+		memcpy(store_ctx.last_committed_blob, blob, SETTINGS_BLOB_SIZE);
+		store_ctx.last_committed_valid = true;
 		LOG_INF("settings restored from I2C EEPROM: keep_warm=%u mode=%u",
 			store_ctx.cached.keep_warm_enabled ? 1U : 0U,
 			(uint8_t)store_ctx.cached.mode);
 	}
-	xSemaphoreGive(store_ctx.lock);
 	return 0;
 }
 
@@ -291,9 +321,7 @@ int settings_store_load(treatment_config_t *config)
 	if ((!store_ctx.initialized) || (config == NULL)) {
 		return -EINVAL;
 	}
-	xSemaphoreTake(store_ctx.lock, portMAX_DELAY);
 	*config = store_ctx.cached;
-	xSemaphoreGive(store_ctx.lock);
 	return 0;
 }
 
@@ -302,16 +330,14 @@ int settings_store_save(const treatment_config_t *config)
 	if ((!store_ctx.initialized) || (config == NULL)) {
 		return -EINVAL;
 	}
-	xSemaphoreTake(store_ctx.lock, portMAX_DELAY);
 	store_ctx.cached = *config;
-	xSemaphoreGive(store_ctx.lock);
 	return 0;
 }
 
 int settings_store_save_delayed(const treatment_config_t *config)
 {
 	int ret = settings_store_save(config);
-	return (ret != 0) ? ret : settings_schedule_save(pdMS_TO_TICKS(APP_SETTINGS_SAVE_DELAY_MS));
+	return (ret != 0) ? ret : settings_schedule_save(APP_SETTINGS_SAVE_DELAY_MS);
 }
 
 #define SETTINGS_PID_ACCESSORS(name, field) \
@@ -320,9 +346,7 @@ int settings_store_save_delayed(const treatment_config_t *config)
 		if ((!store_ctx.initialized) || (pid == NULL)) { \
 			return -EINVAL; \
 		} \
-		xSemaphoreTake(store_ctx.lock, portMAX_DELAY); \
 		*pid = store_ctx.field; \
-		xSemaphoreGive(store_ctx.lock); \
 		return 0; \
 	} \
 	int settings_store_save_##name(const pid_params_t *pid) \
@@ -330,15 +354,13 @@ int settings_store_save_delayed(const treatment_config_t *config)
 		if ((!store_ctx.initialized) || (pid == NULL)) { \
 			return -EINVAL; \
 		} \
-		xSemaphoreTake(store_ctx.lock, portMAX_DELAY); \
 		store_ctx.field = *pid; \
-		xSemaphoreGive(store_ctx.lock); \
 		return 0; \
 	} \
 	int settings_store_save_##name##_delayed(const pid_params_t *pid) \
 	{ \
 		int ret = settings_store_save_##name(pid); \
-		return (ret != 0) ? ret : settings_schedule_save(pdMS_TO_TICKS(APP_SETTINGS_SAVE_DELAY_MS)); \
+		return (ret != 0) ? ret : settings_schedule_save(APP_SETTINGS_SAVE_DELAY_MS); \
 	}
 
 SETTINGS_PID_ACCESSORS(pid, pid_cached)

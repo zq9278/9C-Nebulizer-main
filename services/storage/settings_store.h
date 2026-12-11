@@ -4,6 +4,7 @@
 #include <nebulizer/app_types.h>
 
 int settings_store_init(void);
+void settings_store_poll(void);
 int settings_store_load(treatment_config_t *config);
 int settings_store_save(const treatment_config_t *config);
 int settings_store_save_delayed(const treatment_config_t *config);

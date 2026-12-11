@@ -16,8 +16,8 @@ def main():
         raise SystemExit('Install device pack first: python -m pyocd pack install stm32g070cbtx')
     args=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--onedir',
         '--name','device-backend','--distpath',str(ROOT/'runtime'),'--workpath',str(ROOT/'build/pyinstaller'),
-        '--specpath',str(ROOT/'build'),'--paths',str(TOOLS),'--paths',str(TOOLS/'nebulizer_debug'),
-        '--collect-submodules','pyocd','--collect-submodules','pylink','--copy-metadata','pyocd',
+        '--specpath',str(ROOT/'build'),'--paths',str(TOOLS),
+        '--collect-all','pyocd','--collect-data','lark','--collect-submodules','pylink','--copy-metadata','pyocd',
         '--collect-all','cmsis_pack_manager','--collect-all','libusb_package',
         '--hidden-import','serial.tools.list_ports','--hidden-import','elftools.elf.elffile',
         '--hidden-import','intelhex','--exclude-module','PyQt6','--exclude-module','tkinter',

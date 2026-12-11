@@ -16,21 +16,36 @@ static volatile bool triac_enabled;
 static volatile uint16_t triac_output_permille;
 static uint32_t triac_window_accumulator;
 static uint32_t last_zcd_cycle;
+static bool last_zcd_valid;
+static bool input_supply_enabled;
 
 #define TRIAC_ZCD_MIN_INTERVAL_US 5000U
 
-static int triac_control_set_input_supply(bool enabled)
+static int triac_control_set_input_supply(bool enabled, bool force)
 {
+	int ret;
+
 	/*
 	 * 原理图中 MOC3063 输入 LED 上端由 OTP1 -> Q6 -> Q5(AO3401) 提供电源。
 	 * 如果只拉 TRIAC_EN，而不打开这一路高边供电，Q2 只能下拉一个悬空节点，
 	 * MOC3063 没有 LED 电流，自然不会触发主可控硅。
+	 *
+	 * 缓存当前电平状态，避免每 20 ms 重复调用 HAL_GPIO_Init 关中断重配引脚。
 	 */
-	if (enabled) {
-		return board_gpio_configure(&res->otp_reset, GPIO_OUTPUT_ACTIVE);
+	if (!force && (enabled == input_supply_enabled)) {
+		return 0;
 	}
 
-	return board_gpio_configure(&res->otp_reset, GPIO_INPUT);
+	if (enabled) {
+		ret = board_gpio_configure(&res->otp_reset, GPIO_OUTPUT_ACTIVE);
+	} else {
+		ret = board_gpio_configure(&res->otp_reset, GPIO_INPUT);
+	}
+	if (ret == 0) {
+		input_supply_enabled = enabled;
+	}
+
+	return ret;
 }
 
 static int triac_control_set_gate(bool enabled)
@@ -91,7 +106,7 @@ static void triac_control_zcd_handler(const struct board_device *port,
 	key = runtime_irq_save();
 
 	now_cycle = board_time_us();
-	if (last_zcd_cycle != 0U) {
+	if (last_zcd_valid) {
 		elapsed_us = (uint32_t)(now_cycle - last_zcd_cycle);
 		if (elapsed_us < TRIAC_ZCD_MIN_INTERVAL_US) {
 			runtime_irq_restore(key);
@@ -99,6 +114,7 @@ static void triac_control_zcd_handler(const struct board_device *port,
 		}
 	}
 	last_zcd_cycle = now_cycle;
+	last_zcd_valid = true;
 
 	if (!triac_enabled || (triac_output_permille == 0U)) {
 		triac_control_reset_window_locked();
@@ -138,7 +154,7 @@ int triac_control_init(void)
 		return ret;
 	}
 
-	ret = triac_control_set_input_supply(false);
+	ret = triac_control_set_input_supply(false, true);
 	if (ret != 0) {
 		return ret;
 	}
@@ -151,6 +167,7 @@ int triac_control_init(void)
 	triac_enabled = false;
 	triac_output_permille = 0U;
 	last_zcd_cycle = 0U;
+	last_zcd_valid = false;
 	triac_control_reset_window_locked();
 
 	board_gpio_callback_init(&zcd_callback, triac_control_zcd_handler,
@@ -177,11 +194,18 @@ int triac_control_set_output_permille(uint16_t output_permille)
 		return -EINVAL;
 	}
 
+	/*
+	 * 平滑调节非零功率时保留累加器与过零防抖时间戳，避免温度 ±0.1C 抖动
+	 * 频繁清零累加器导致低功率下可控硅“饿死”不导通，或破坏 5ms 过零滤波。
+	 */
 	key = runtime_irq_save();
 	if (triac_output_permille != output_permille) {
+		bool zero_transition = (triac_output_permille == 0U) || (output_permille == 0U);
+
 		triac_output_permille = output_permille;
-		last_zcd_cycle = 0U;
-		triac_control_reset_window_locked();
+		if (zero_transition) {
+			triac_control_reset_window_locked();
+		}
 	}
 	runtime_irq_restore(key);
 
@@ -199,7 +223,7 @@ int triac_control_set_enabled(bool enabled)
 	int ret;
 
 	if (enabled) {
-		ret = triac_control_set_input_supply(true);
+		ret = triac_control_set_input_supply(true, false);
 		if (ret != 0) {
 			return ret;
 		}
@@ -210,7 +234,6 @@ int triac_control_set_enabled(bool enabled)
 	triac_enabled = enabled;
 	if (!enabled) {
 		triac_output_permille = 0U;
-		last_zcd_cycle = 0U;
 		triac_control_reset_window_locked();
 	}
 	runtime_irq_restore(key);
@@ -221,8 +244,10 @@ int triac_control_set_enabled(bool enabled)
 
 	if (!enabled) {
 		(void)triac_control_set_gate(false);
-		(void)triac_control_set_input_supply(false);
-		LOG_INF("triac disabled");
+		(void)triac_control_set_input_supply(false, false);
+		if (was_enabled) {
+			LOG_INF("triac disabled");
+		}
 	}
 
 	return 0;
@@ -235,10 +260,9 @@ int triac_control_stop(void)
 	key = runtime_irq_save();
 	triac_enabled = false;
 	triac_output_permille = 0U;
-	last_zcd_cycle = 0U;
 	triac_control_reset_window_locked();
 	runtime_irq_restore(key);
 	(void)triac_control_set_gate(false);
-	(void)triac_control_set_input_supply(false);
+	(void)triac_control_set_input_supply(false, false);
 	return 0;
 }

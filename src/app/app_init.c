@@ -71,17 +71,16 @@ int app_init(void)
 		return ret;
 	}
 
-	/* 同步并恢复 PB11 出口温度风扇 PID。 */
+	/* 同步并恢复 PB11 出口温度风扇 PID；EEPROM 旧参数越界时回退默认值，避免开机锁死。 */
 	fan_control_get_pid(&fan_pid);
 	app_context_set_fan_pid(&fan_pid);
 	ret = settings_store_load_fan_pid(&fan_pid);
 	if (ret == 0) {
-		ret = fan_control_set_pid(&fan_pid);
-		if (ret != 0) {
-			LOG_ERR("fan pid load failed: %d", ret);
-			return ret;
+		if (fan_control_set_pid(&fan_pid) == 0) {
+			app_context_set_fan_pid(&fan_pid);
+		} else {
+			LOG_WRN("stored fan pid out of range, keeping defaults");
 		}
-		app_context_set_fan_pid(&fan_pid);
 	}
 
 	/* 热控初始化会建立 PID 默认状态与 TRIAC 控制基础。 */
@@ -95,16 +94,14 @@ int app_init(void)
 	heat_control_get_pid(&pid);
 	app_context_set_heat_pid(&pid);
 
-	/* 如果存储里有历史 PID 参数，则覆盖默认 PID 并同步回上下文。 */
+	/* 如果存储里有历史 PID 参数，则覆盖默认 PID 并同步回上下文；非法值回退默认。 */
 	ret = settings_store_load_pid(&pid);
 	if (ret == 0) {
-		ret = heat_control_set_pid(&pid);
-		if (ret != 0) {
-			LOG_ERR("heat pid load failed: %d", ret);
-			return ret;
+		if (heat_control_set_pid(&pid) == 0) {
+			app_context_set_heat_pid(&pid);
+		} else {
+			LOG_WRN("stored heat pid out of range, keeping defaults");
 		}
-
-		app_context_set_heat_pid(&pid);
 	}
 
 	/* PB10 预热 PID 使用独立参数，不能与 PB11 出口 PID 共用积分和增益。 */
@@ -112,12 +109,11 @@ int app_init(void)
 	app_context_set_preheat_pid(&preheat_pid);
 	ret = settings_store_load_preheat_pid(&preheat_pid);
 	if (ret == 0) {
-		ret = heat_control_set_preheat_pid(&preheat_pid);
-		if (ret != 0) {
-			LOG_ERR("preheat pid load failed: %d", ret);
-			return ret;
+		if (heat_control_set_preheat_pid(&preheat_pid) == 0) {
+			app_context_set_preheat_pid(&preheat_pid);
+		} else {
+			LOG_WRN("stored preheat pid out of range, keeping defaults");
 		}
-		app_context_set_preheat_pid(&preheat_pid);
 	}
 
 	/* 雾化服务包含对独立雾化板的链路建立与状态机准备。 */

@@ -1,3 +1,5 @@
+> Historical UI requirements. Current implementation: `tools/workbench/` (Electron); old Qt/PyQt implementations have been removed. See `tools/workbench/README.md`.
+
 # Nebulizer Host UI over USART1
 
 ## Scope
@@ -17,11 +19,10 @@ The design goal is to let a maintenance engineer or manufacturing tool:
 
 ## Recommended Desktop Layout
 
-The repository now contains a standalone Qt desktop scaffold under
-`tools/nebulizer_host_qt/`.
+The repository now contains an Electron desktop workbench under
+`tools/workbench/`.
 
-If you prefer Python delivery and faster GUI iteration, the repository also contains a
-PyQt6 implementation under `tools/nebulizer_host_pyqt/`.
+Hardware I/O runs in its independent Python backend; the user interface uses Electron.
 
 Recommended layout:
 
@@ -293,12 +294,12 @@ Recommended UI behavior:
 Repository implementation:
 
 - Desktop app scaffold:
-  - `tools/nebulizer_host_qt/`
-- PyQt desktop app:
-  - `tools/nebulizer_host_pyqt/`
+  - `tools/workbench/`
+- Electron desktop app:
+  - `tools/workbench/`
 - Custom trend widget:
   - `tools/nebulizer_host_qt/src/TrendWidget.*`
-  - `tools/nebulizer_host_pyqt/trend_widget.py`
+  - `tools/workbench/packages/charts/`
 - Shared protocol IDs reused from firmware:
   - `include/nebulizer/protocol_ids.h`
 - Firmware protocol encode/decode:

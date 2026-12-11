@@ -39,19 +39,22 @@ async function main() {
       file,
     );
     assert.equal(inspected.length, 131072);
-    await page.getByTestId("nav-parameters").click();
+    await page.getByTestId("nav-monitor").click();
+    await page.getByTestId("tool-parameters").click();
     await page.getByRole("heading", { name: "参数工作区" }).waitFor();
     const temp = page.locator("input[type=number]").first();
     await temp.fill("39.2");
     await page.getByTestId("nav-monitor").click();
-    await page.getByTestId("nav-parameters").click();
+    await page.getByTestId("nav-monitor").click();
+    await page.getByTestId("tool-parameters").click();
     assert.equal(
       await page.locator("input[type=number]").first().inputValue(),
       "39.2",
     );
     for (const id of [
-      "maintenance",
-      "trends",
+      "overview",
+      "autotune",
+      "stability",
       "update",
       "factory",
       "logs",
@@ -98,17 +101,26 @@ async function main() {
         mist_level: 2,
         keep_warm_enabled: 0,
       },
-      pids: Object.fromEntries(
-        ["heat", "fan", "preheat"].map((g) => [
-          g,
-          {
-            kp_milli: 9000,
-            ki_milli: 0,
-            kd_milli: 0,
-            integral_limit_permille: 400,
-          },
-        ]),
-      ),
+      pids: {
+        heat: {
+          kp_milli: 2500,
+          ki_milli: 120,
+          kd_milli: 3500,
+          integral_limit_permille: 180,
+        },
+        preheat: {
+          kp_milli: 8000,
+          ki_milli: 150,
+          kd_milli: 0,
+          integral_limit_permille: 350,
+        },
+        fan: {
+          kp_milli: 4000,
+          ki_milli: 0,
+          kd_milli: 0,
+          integral_limit_permille: 50,
+        },
+      },
       runtime: {
         state: 2,
         remaining_sec: 600,
@@ -118,6 +130,7 @@ async function main() {
         adc: [1200, 1300, 1400, 1500],
         sample_ms: 0,
         phase: 0,
+        pot_target: 760,
         heat_output: 0,
         fan_output: 0,
         fan_base: 0,
@@ -151,6 +164,7 @@ async function main() {
         });
       }
     }, snapshot);
+    await page.getByTestId("tool-monitor").click();
     await page.waitForTimeout(500);
     assert.equal(
       await page.getByRole("button", { name: "开始治疗" }).isDisabled(),
@@ -158,6 +172,20 @@ async function main() {
     );
     await page.screenshot({
       path: path.join(root, "test-results/desktop-samples.png"),
+      fullPage: true,
+    });
+    await page.getByTestId("nav-autotune").click();
+    await page.getByRole("button", { name: "分析当前曲线" }).click();
+    await page.getByRole("heading", { name: "辨识结果与极速无超调推荐参数" }).waitFor();
+    await page.screenshot({
+      path: path.join(root, "test-results/desktop-autotune.png"),
+      fullPage: true,
+    });
+    await page.setViewportSize({ width: 820, height: 720 });
+    await page.getByTestId("nav-monitor").click();
+    await page.waitForTimeout(200);
+    await page.screenshot({
+      path: path.join(root, "test-results/desktop-narrow.png"),
       fullPage: true,
     });
     assert.deepEqual(errors, []);

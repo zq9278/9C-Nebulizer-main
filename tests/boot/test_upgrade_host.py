@@ -9,10 +9,8 @@ import threading
 import time
 import unittest
 import zlib
-from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[2]
-os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(ROOT/'tools'))
 from fw_update.protocol import (Firmware,Decoder,frame,package_bytes,metadata_bytes,
     BootReply,APP_BASE,APP_MAX,RAM_END,TARGET,INFO,ENTER,BEGIN,DATA,END,RUN,REPLY)
@@ -121,44 +119,5 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaisesRegex(BootRejected,'rejected'):
                 Updater(port,log=lambda s:None,clock=port.clock).connect_boot()
             self.assertFalse(any(w[1]==BEGIN for w in port.writes))
-
-class UpgradeGuiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtGui import QFontDatabase,QFont
-        cls.app=QApplication.instance() or QApplication([])
-        # The Windows offscreen platform has no system fonts by default.
-        font=Path('C:/Windows/Fonts/msyh.ttc')
-        if not QFontDatabase.families() and font.exists():
-            QFontDatabase.addApplicationFont(str(font))
-            cls.app.setFont(QFont('Microsoft YaHei',10))
-    def test_worker_owns_port_and_dialog_finishes(self):
-        from fw_update.gui import UpgradeDialog
-        window=UpgradeDialog(port='SIMULATED')
-        window.package.setText(str(ROOT/'build/upgrade-release/nebulizer.nfu'))
-        with patch('serial.Serial',side_effect=lambda *a,**k:CBootPort()):
-            window.begin()
-            self.assertFalse(window.start.isEnabled())
-            self.assertFalse(window.port.isEnabled())
-            deadline=time.monotonic()+5
-            while window.worker and time.monotonic()<deadline:
-                self.app.processEvents();time.sleep(.005)
-            if window.worker:
-                window.cancel_update();window.worker.wait(3000);self.app.processEvents()
-                self.fail('upgrade worker did not finish')
-            self.assertTrue(window.start.isEnabled())
-            self.assertEqual(window.progress.value(),100)
-            self.assertIn('startup confirmed',window.logs.toPlainText())
-        window.show();self.app.processEvents()
-        window.grab().save(str(ROOT/'build/tests/firmware_upgrade_ui.png'))
-        window.close()
-    def test_invalid_package_never_opens_port(self):
-        from fw_update.gui import UpgradeDialog
-        window=UpgradeDialog(port='SIMULATED');window.package.setText('missing.nfu')
-        with patch('serial.Serial') as port,patch('fw_update.gui.QMessageBox.warning') as warning:
-            window.begin();port.assert_not_called();warning.assert_called_once()
-            self.assertIsNone(window.worker)
-        window.close()
 
 if __name__=='__main__':unittest.main(verbosity=2)

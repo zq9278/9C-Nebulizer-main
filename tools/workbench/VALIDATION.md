@@ -7,10 +7,10 @@
 | `npm run build` | 通过 | TypeScript 和 Vite 生产构建 |
 | `npm test` | 6 项通过 | 环形缓存、保留尖峰抽样、CSV、配置顺序及 PID 编码 |
 | `python tools/workbench/tests/test_backend.py` | 3 项通过 | 无硬件假串口、真实帧/快照编解码、作业互斥、确认、NACK 停止批次 |
-| `python tests/debug/test_factory_flash.py` | 6 项通过 | 镜像检查、J-Link/DAPLink mock、完整读回、复位顺序、失败拦截 |
-| `python tests/debug/test_debug_host.py` | 24 项通过 | 原 SWD 邮箱会话、参数、曲线及界面回归 |
+| `python tests/debug/test_factory_flash.py` | 5 项通过 | 镜像检查、J-Link/DAPLink mock、完整读回、复位顺序、失败拦截；已移除旧 Qt 对话框测试 |
+| `python tests/debug/test_debug_host.py` | 13 项通过 | 迁移后 SWD 邮箱会话、参数、Flash/ELF 校验；旧 Qt/worker 测试随实现移除 |
 | `python tests/debug/test_daplink_transport.py` | 3 项通过 | DAPLink 配置、写入及异常清理 |
-| `python tests/boot/test_upgrade_host.py` | 9 项通过 | 升级包及真实 C Boot 模拟器协议往返、重传、取消和 GUI 回归 |
+| `python tests/boot/test_upgrade_host.py` | 7 项通过 | 升级包及真实 C Boot 模拟器协议往返、重传、取消；旧 Qt 界面测试移除 |
 | `npm run test:desktop` | 通过 | 真实 Electron 进程、隔离 preload、Python RPC、模块切换、草稿保留、确认拦截、合成采样曲线 |
 | `npm run dist` | 通过 | 内置无 Qt 后台、Python 运行时、G0 DFP、Windows portable EXE |
 | `node tests/packaged.cjs` | 通过 | 实际发布目录的 Electron、内置后台启动、串口枚举、工厂镜像解析；外部 Python 路径刻意设为不存在 |

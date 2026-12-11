@@ -24,33 +24,70 @@
 #include <platform/runtime.h>
 #include <platform/log.h>
 
-#define HOST_ERR_STATE_REJECTED 0x40U
-#define HOST_ERR_OTP_RESET_FAILED 0x41U
-#define HOST_ERR_COVER_OPEN 0x42U
-#define HOST_ERR_MIST_LOW_WATER 0x43U
-#define HOST_ERR_MIST_OFFLINE 0x44U
+#define HOST_ERR_STATE_REJECTED     0x40U
+#define HOST_ERR_OTP_RESET_FAILED   0x41U
+#define HOST_ERR_COVER_OPEN         0x42U
+#define HOST_ERR_MIST_LOW_WATER     0x43U
+#define HOST_ERR_MIST_OFFLINE       0x44U
 #define HOST_ERR_MIST_SAFETY_LOCKED 0x45U
 
-
-static StackType_t app_task_stack[APP_TASK_STACK_SIZE / sizeof(StackType_t)];
-static StackType_t host_rx_stack[APP_COMM_STACK_SIZE / sizeof(StackType_t)];
-static StackType_t mist_stack[APP_COMM_STACK_SIZE / sizeof(StackType_t)];
-static StackType_t supervisor_stack[APP_CONTROL_STACK_SIZE / sizeof(StackType_t)];
-
-static StaticTask_t app_task_thread;
-static StaticTask_t host_rx_thread;
-static StaticTask_t mist_thread;
-static StaticTask_t supervisor_thread;
 static maintenance_control_t maintenance_ctx;
+static bool maintenance_pa5_limited;
 static bool treatment_official_started;
-static bool suppress_keep_warm_started_event;
-/* Shared by the control producer and AppTask consumer. Protected below. */
 static bool preheat_ready_pending;
+static uint8_t debug_command_error;
+static bool debug_release_hold;
 
+/* 非阻塞开机自检计时器。 */
+static struct {
+	bool active;
+	uint32_t deadline_ms;
+} self_test_state;
+
+/*
+ * 非阻塞 START 前 OTP 复位状态机：
+ * - 拉高 PA7 保持 APP_OTP_RESET_HIGH_MS (1000ms) 期间主循环完全不阻塞；
+ * - 采样、安全联锁、心跳、STOP/FAULT 仍以全速运行；
+ * - 期间控制相位暂停驱动加热，彻底消除与 KEEP_WARM 争抢 PA7 引脚的问题。
+ */
+static struct {
+	bool active;
+	host_cmd_event_t cmd;
+	uint32_t deadline_ms;
+} pending_start;
+
+/* 周期调度时间表（全部基于 1ms SysTick）。 */
+static struct {
+	uint32_t next_sensor_ms;
+	uint32_t next_safety_ms;
+	uint32_t next_control_ms;
+	uint32_t next_telemetry_ms;
+	uint32_t next_debug_ms;
+} loop_sched;
+
+static bool app_state_is_session(treatment_state_t state)
+{
+	return (state == TREATMENT_STATE_PREHEATING) ||
+	       (state == TREATMENT_STATE_RUNNING_HOT) ||
+	       (state == TREATMENT_STATE_RUNNING_COLD) ||
+	       (state == TREATMENT_STATE_PAUSED);
+}
+
+static bool app_state_is_startable(treatment_state_t state)
+{
+	return (state == TREATMENT_STATE_READY) ||
+	       (state == TREATMENT_STATE_CONFIGURING) ||
+	       (state == TREATMENT_STATE_DONE) ||
+	       (state == TREATMENT_STATE_KEEP_WARM);
+}
+
+static void app_maintenance_drive_outputs(const maintenance_control_t *maint,
+					  const sensor_snapshot_t *sensors);
 static void app_maintenance_apply_outputs(void);
 static void app_maintenance_stop_outputs(void);
 static void app_publish_status_snapshot(void);
 static void app_submit_simple_event(app_event_type_t type);
+static void app_pending_start_abort(uint8_t error);
 static void app_run_sensor_phase(void);
 static void app_run_control_phase(void);
 static void app_run_safety_phase(void);
@@ -65,13 +102,6 @@ static void app_send_treatment_event(uint8_t event_id)
 	debug_service_event(1, event_id, &status);
 }
 
-/*
- * 按小端格式解析 16 位整数。
- *
- * 通信协议里上位机发来的数据是字节流，业务层不能直接强转结构体，
- * 否则会受到对齐、端序、编译器布局等问题影响。这里显式按协议定义解析，
- * 既安全，也更容易定位通信问题。
- */
 static bool app_parse_le16(const uint8_t *data, uint16_t len, uint16_t *value)
 {
 	if (len < 2U) {
@@ -82,7 +112,6 @@ static bool app_parse_le16(const uint8_t *data, uint16_t len, uint16_t *value)
 	return true;
 }
 
-/* 与 app_parse_le16() 相同，只是这里解析的是 32 位有符号整数。 */
 static bool app_parse_le32(const uint8_t *data, uint16_t len, int32_t *value)
 {
 	if (len < 4U) {
@@ -96,18 +125,6 @@ static bool app_parse_le32(const uint8_t *data, uint16_t len, int32_t *value)
 	return true;
 }
 
-/*
- * 解析一组 PID 参数。
- *
- * 上位机一次下发 4 个 int32：
- * - kp_milli
- * - ki_milli
- * - kd_milli
- * - integral_limit_permille
- *
- * 这里不直接假定负载一定完整，而是逐字段解析并做长度保护，
- * 这样协议版本变化或异常帧都不会把内存读穿。
- */
 static bool app_parse_pid_params(const uint8_t *data, uint16_t len, pid_params_t *pid)
 {
 	if ((pid == NULL) || (len < 16U)) {
@@ -120,21 +137,36 @@ static bool app_parse_pid_params(const uint8_t *data, uint16_t len, pid_params_t
 	       app_parse_le32(&data[12], len - 12U, &pid->integral_limit_permille);
 }
 
+static void app_command_ack(const host_cmd_event_t *cmd, bool ok, uint8_t error)
+{
+	if (cmd->debug_session) {
+		debug_command_error = ok ? 0U : error;
+	} else {
+		(void)host_comm_service_send_ack(cmd->frame_id, cmd->command_id, ok, error);
+	}
+}
+
+static void app_command_finish_deferred(const host_cmd_event_t *cmd, bool ok, uint8_t error)
+{
+	if (cmd->debug_session) {
+		debug_service_complete(cmd, ok ? 0U : error);
+	} else {
+		(void)host_comm_service_send_ack(cmd->frame_id, cmd->command_id, ok, error);
+	}
+}
+
 /*
- * 统一执行状态迁移后的副作用。
- *
- * 状态机本身只负责回答“下一个状态应该是什么”，这里负责把这个状态真正落地：
- * - 更新 app_context 中的状态值
- * - 根据目标状态停机、清维护输出或进入安全态
- * - 发布最新状态快照
- *
- * 这样可以把“状态判定”和“状态落地动作”清晰拆开。
+ * 统一执行状态迁移后的副作用：更新状态、收口执行器、发布快照并按协议顺序发送事件。
  */
-static void app_apply_state_transition(treatment_state_t state)
+static void app_apply_state_transition_ex(treatment_state_t state, bool emit_finished)
 {
 	treatment_state_t previous_state = app_context_get_state();
 
 	app_context_set_state(state);
+	if ((previous_state == TREATMENT_STATE_PREHEATING) &&
+	    (state != TREATMENT_STATE_PREHEATING)) {
+		preheat_ready_pending = false;
+	}
 	if ((previous_state == TREATMENT_STATE_PAUSED) &&
 	    ((state == TREATMENT_STATE_PREHEATING) ||
 	     (state == TREATMENT_STATE_RUNNING_HOT) ||
@@ -151,9 +183,6 @@ static void app_apply_state_transition(treatment_state_t state)
 		treatment_official_started = false;
 		maintenance_ctx.active = false;
 		app_maintenance_stop_outputs();
-		heat_control_stop();
-		mist_service_request_stop();
-		fan_control_stop();
 		break;
 
 	case TREATMENT_STATE_PAUSED:
@@ -170,16 +199,9 @@ static void app_apply_state_transition(treatment_state_t state)
 		break;
 
 	case TREATMENT_STATE_DONE:
-		maintenance_ctx.active = false;
-		app_maintenance_stop_outputs();
-		safety_service_enter_safe_state(FAULT_NONE);
-		break;
-
 	case TREATMENT_STATE_KEEP_WARM:
 		maintenance_ctx.active = false;
-		fan_control_stop();
-		mist_service_request_stop();
-		heat_control_stop();
+		app_maintenance_stop_outputs();
 		break;
 
 	default:
@@ -192,9 +214,16 @@ static void app_apply_state_transition(treatment_state_t state)
 	    (state != TREATMENT_STATE_KEEP_WARM)) {
 		app_send_treatment_event(HOST_TREATMENT_EVT_KEEP_WARM_STOPPED);
 	}
+
+	if (emit_finished) {
+		if (treatment_official_started) {
+			app_send_treatment_event(HOST_TREATMENT_EVT_FINISHED);
+		}
+		treatment_official_started = false;
+	}
+
 	if ((state == TREATMENT_STATE_KEEP_WARM) &&
-	    (previous_state != TREATMENT_STATE_KEEP_WARM) &&
-	    !suppress_keep_warm_started_event) {
+	    (previous_state != TREATMENT_STATE_KEEP_WARM)) {
 		app_send_treatment_event(HOST_TREATMENT_EVT_KEEP_WARM_STARTED);
 	}
 
@@ -209,16 +238,13 @@ static void app_apply_state_transition(treatment_state_t state)
 		treatment_official_started = true;
 		app_send_treatment_event(HOST_TREATMENT_EVT_STARTED);
 	}
-
 }
 
-/*
- * 统一发布运行状态快照。
- *
- * 当前系统对外的可见状态主要通过 host_comm_service 发给上位机。
- * 这里把“状态”和“运行态快照”一起发，确保状态迁移后上位机能尽快看到
- * 最新的治疗状态、剩余时间、传感器和雾化板摘要。
- */
+static void app_apply_state_transition(treatment_state_t state)
+{
+	app_apply_state_transition_ex(state, false);
+}
+
 static void app_publish_status_snapshot(void)
 {
 	telemetry_status_t status;
@@ -228,33 +254,71 @@ static void app_publish_status_snapshot(void)
 	(void)host_comm_service_send_runtime(&status);
 }
 
-/*
- * 维护模式下直接下发人工控制输出。
- *
- * 维护模式绕过正常治疗状态机，由维修或调试命令直接驱动风机、雾化和加热。
- * 为了避免维护逻辑散落在多个线程里，这里统一写入上下文并推动三个执行器。
- */
-static void app_maintenance_apply_outputs(void)
+static void app_maintenance_drive_outputs(const maintenance_control_t *maint,
+					  const sensor_snapshot_t *sensors)
 {
-	app_context_set_maintenance(&maintenance_ctx);
-	fan_control_set_level(maintenance_ctx.fan_level);
-	mist_service_set_desired(maintenance_ctx.mist_level != MIST_LEVEL_UI_OFF,
-				 maintenance_ctx.mist_level);
-	if (maintenance_ctx.heat_output_permille > 0U) {
-		(void)heat_control_manual_set(maintenance_ctx.heat_output_permille);
+	bool heat_blocked = false;
+
+	fan_control_set_level(maint->fan_level);
+	mist_service_set_desired(maint->mist_level != MIST_LEVEL_UI_OFF,
+				 maint->mist_level);
+	if (maint->heat_output_permille > 0U) {
+		if (sensors != NULL) {
+			int16_t kettle_temp = sensors->ntc_deci_c[BOARD_NTC_KETTLE];
+			bool was_limited = maintenance_pa5_limited;
+
+			if (kettle_temp >= APP_HEAT_PA5_STOP_DECI_C) {
+				maintenance_pa5_limited = true;
+			} else if (was_limited && (kettle_temp <= APP_HEAT_PA5_RESUME_DECI_C)) {
+				maintenance_pa5_limited = false;
+			}
+
+			if (maintenance_pa5_limited) {
+				if (!was_limited) {
+					LOG_WRN("maintenance PA5 cutoff active: temp=%d cutoff=%u",
+						kettle_temp, (unsigned int)APP_HEAT_PA5_STOP_DECI_C);
+				}
+				heat_blocked = true;
+			} else if (was_limited) {
+				LOG_INF("maintenance PA5 recovered: temp=%d resume=%u",
+					kettle_temp, (unsigned int)APP_HEAT_PA5_RESUME_DECI_C);
+			}
+
+			if (sensors->ntc_open[BOARD_NTC_KETTLE] ||
+			    sensors->ntc_short[BOARD_NTC_KETTLE] ||
+			    sensors->ntc_open[BOARD_NTC_OUTLET1] ||
+			    sensors->ntc_short[BOARD_NTC_OUTLET1] ||
+			    sensors->ntc_open[BOARD_NTC_OUTLET2] ||
+			    sensors->ntc_short[BOARD_NTC_OUTLET2] ||
+			    (sensors->ntc_deci_c[BOARD_NTC_OUTLET1] >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C) ||
+			    (sensors->ntc_deci_c[BOARD_NTC_OUTLET2] >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C)) {
+				heat_blocked = true;
+			}
+		}
+
+		if (heat_blocked) {
+			(void)heat_control_manual_stop();
+		} else {
+			(void)heat_control_manual_set(maint->heat_output_permille);
+		}
 	} else {
+		maintenance_pa5_limited = false;
 		(void)heat_control_manual_stop();
 	}
 }
 
-/*
- * 退出维护模式或进入故障/就绪态时，统一关闭人工输出。
- *
- * 这里不仅停止三个执行器，也会把 maintenance_ctx 清零并回写 app_context，
- * 这样上位机和其他线程看到的维护状态始终一致。
- */
+static void app_maintenance_apply_outputs(void)
+{
+	telemetry_status_t status;
+
+	app_context_set_maintenance(&maintenance_ctx);
+	app_context_get_status(&status);
+	app_maintenance_drive_outputs(&maintenance_ctx, &status.sensors);
+}
+
 static void app_maintenance_stop_outputs(void)
 {
+	maintenance_pa5_limited = false;
 	maintenance_ctx.fan_level = AIR_LEVEL_OFF;
 	maintenance_ctx.mist_level = MIST_LEVEL_UI_OFF;
 	maintenance_ctx.heat_output_permille = 0U;
@@ -264,13 +328,6 @@ static void app_maintenance_stop_outputs(void)
 	heat_control_manual_stop();
 }
 
-/*
- * 提交一个不带负载的简单事件。
- *
- * ControlSupervisorTask 会把周期检测得到的“事实”转换成事件，
- * 例如治疗结束、暂停、恢复、故障等。状态迁移仍然只在 AppTask 中完成，
- * 这样状态机入口始终保持单一。
- */
 static void app_submit_simple_event(app_event_type_t type)
 {
 	app_event_t evt = {
@@ -282,27 +339,75 @@ static void app_submit_simple_event(app_event_type_t type)
 	}
 }
 
-/*
- * 处理上位机业务命令。
- *
- * 这里是整个应用的“命令裁决中心”：
- * 1. 参数合法性校验
- * 2. 维护模式约束
- * 3. 运行前置条件检查（盖子、缺水、雾化板在线等）
- * 4. 是否需要进入状态机
- * 5. 配置写回和延迟保存
- *
- * 规则上尽量保持：
- * - 简单配置命令：直接生效并应答
- * - 影响状态的命令：交给状态机决定是否接受
- */
-/* Debug results are published after all state-transition side effects finish. */
-static uint8_t debug_command_error;
-static bool debug_release_hold;
-static void app_command_ack(const host_cmd_event_t *cmd, bool ok, uint8_t error)
+static void app_pending_start_abort(uint8_t error)
 {
-	if (cmd->debug_session) debug_command_error = ok ? 0 : error;
-	else (void)host_comm_service_send_ack(cmd->frame_id, cmd->command_id, ok, error);
+	host_cmd_event_t saved;
+
+	if (!pending_start.active) {
+		return;
+	}
+
+	saved = pending_start.cmd;
+	pending_start.active = false;
+	(void)mist_service_otp_reset_end();
+	app_command_finish_deferred(&saved, false, error);
+}
+
+static void app_pending_start_poll(uint32_t now_ms)
+{
+	telemetry_status_t status;
+	host_cmd_event_t cmd;
+	app_event_t sm_evt = { .type = APP_EVT_START };
+	treatment_state_t next_state;
+	bool accepted = false;
+	uint8_t error;
+
+	if (!pending_start.active) {
+		return;
+	}
+
+	if ((int32_t)(now_ms - pending_start.deadline_ms) < 0) {
+		return;
+	}
+
+	cmd = pending_start.cmd;
+	pending_start.active = false;
+	if (mist_service_otp_reset_end() != 0) {
+		LOG_ERR("otp reset end failed before HOST_CMD_START");
+		app_command_finish_deferred(&cmd, false, HOST_ERR_OTP_RESET_FAILED);
+		return;
+	}
+
+	error = debug_service_authorize(&cmd);
+	if (error != 0U) {
+		app_command_finish_deferred(&cmd, false, error);
+		return;
+	}
+
+	app_context_get_status(&status);
+	if (!app_state_is_startable(status.state) || status.maintenance.active ||
+	    (status.fault != FAULT_NONE) || !status.sensors.cover_closed ||
+	    !status.mist.online || status.mist.low_water || status.mist.safety_locked) {
+		app_command_finish_deferred(&cmd, false, HOST_ERR_STATE_REJECTED);
+		return;
+	}
+
+	next_state = treatment_sm_handle_event(status.state, &sm_evt, &status, &accepted);
+	if (!accepted) {
+		app_command_finish_deferred(&cmd, false, HOST_ERR_STATE_REJECTED);
+		return;
+	}
+
+	debug_release_hold = false;
+	app_context_set_remaining_sec(status.config.duration_sec);
+	treatment_official_started = false;
+	if (!cmd.debug_session) {
+		(void)host_comm_service_send_ack(cmd.frame_id, cmd.command_id, true, 0U);
+		app_apply_state_transition(next_state);
+	} else {
+		app_apply_state_transition(next_state);
+		debug_service_complete(&cmd, 0U);
+	}
 }
 
 static void app_handle_host_command(const host_cmd_event_t *cmd)
@@ -319,32 +424,53 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 	app_context_get_status(&status);
 	config = status.config;
 	error = debug_service_authorize(cmd);
-	if (error) { app_command_ack(cmd, false, error); return; }
+	if (error != 0U) {
+		app_command_ack(cmd, false, error);
+		return;
+	}
 
 	switch (cmd->command_id) {
 	case HOST_CMD_ENTER_BOOT:
 #if defined(NEBULIZER_BOOT_LAYOUT) && NEBULIZER_BOOT_LAYOUT
-		/* Only USART1 requests, outside treatment/maintenance/keep-warm.
-		 * No parameter changes or delayed state transitions before the reset. */
-		if (cmd->debug_session || cmd->data_len != 8U ||
-		    memcmp(cmd->data, NB_ENTER_COOKIE, 8U) != 0) { error = 0x71U; break; }
-		if (status.maintenance.active ||
-		    (status.state != TREATMENT_STATE_READY && status.state != TREATMENT_STATE_DONE &&
-		     status.state != TREATMENT_STATE_PAUSED && status.state != TREATMENT_STATE_FAULT)) {
-			error = HOST_ERR_STATE_REJECTED; break;
+		/* Only USART1 requests, outside treatment/maintenance/keep-warm/start-otp. */
+		if (cmd->debug_session || (cmd->data_len != 8U) ||
+		    (memcmp(cmd->data, NB_ENTER_COOKIE, 8U) != 0)) {
+			error = 0x71U;
+			break;
+		}
+		if (status.maintenance.active || pending_start.active ||
+		    ((status.state != TREATMENT_STATE_READY) &&
+		     (status.state != TREATMENT_STATE_DONE) &&
+		     (status.state != TREATMENT_STATE_PAUSED) &&
+		     (status.state != TREATMENT_STATE_FAULT))) {
+			error = HOST_ERR_STATE_REJECTED;
+			break;
 		}
 		platform_enter_boot(cmd->frame_id);
 		return;
 #else
-		error = 0x7FU; break;
+		error = 0x7FU;
+		break;
 #endif
+
 	case HOST_CMD_HEARTBEAT:
-		if (!cmd->debug_session) app_context_heartbeat_touch();
-		app_command_ack(cmd, true, 0);
+		if (!cmd->debug_session) {
+			app_context_heartbeat_touch();
+		}
+		app_command_ack(cmd, true, 0U);
 		return;
+
 	case HOST_CMD_SET_MODE:
 		if ((cmd->data_len < 1U) || (cmd->data[0] > TREATMENT_MODE_COLD)) {
 			error = 1U;
+			break;
+		}
+		if (app_state_is_session(status.state)) {
+			if (config.mode == (treatment_mode_t)cmd->data[0]) {
+				app_command_ack(cmd, true, 0U);
+				return;
+			}
+			error = HOST_ERR_STATE_REJECTED;
 			break;
 		}
 
@@ -352,10 +478,11 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		app_context_set_config(&config);
 		app_context_set_remaining_sec(config.duration_sec);
 		(void)settings_store_save_delayed(&config);
-		if (config.keep_warm_enabled &&
-			   ((status.state == TREATMENT_STATE_READY) ||
-			    (status.state == TREATMENT_STATE_CONFIGURING) ||
-			    (status.state == TREATMENT_STATE_DONE))) {
+		if ((config.mode == TREATMENT_MODE_HOT) &&
+		    config.keep_warm_enabled &&
+		    ((status.state == TREATMENT_STATE_READY) ||
+		     (status.state == TREATMENT_STATE_CONFIGURING) ||
+		     (status.state == TREATMENT_STATE_DONE))) {
 			app_apply_state_transition(TREATMENT_STATE_KEEP_WARM);
 		}
 		app_command_ack(cmd, true, 0U);
@@ -384,7 +511,9 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 
 		config.duration_sec = (uint16_t)(value16 * 60U);
 		app_context_set_config(&config);
-		app_context_set_remaining_sec(config.duration_sec);
+		if (!app_state_is_session(status.state)) {
+			app_context_set_remaining_sec(config.duration_sec);
+		}
 		(void)settings_store_save_delayed(&config);
 		app_command_ack(cmd, true, 0U);
 		return;
@@ -410,9 +539,12 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		config.mist_level = (mist_level_t)cmd->data[0];
 		app_context_set_config(&config);
 		(void)settings_store_save_delayed(&config);
-		mist_service_set_desired(status.state == TREATMENT_STATE_RUNNING_HOT ||
-					 status.state == TREATMENT_STATE_RUNNING_COLD,
-					 config.mist_level);
+		if (!status.maintenance.active &&
+		    ((status.state == TREATMENT_STATE_RUNNING_HOT) ||
+		     (status.state == TREATMENT_STATE_RUNNING_COLD))) {
+			mist_service_set_desired(config.mist_level != MIST_LEVEL_UI_OFF,
+						 config.mist_level);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
@@ -442,6 +574,11 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 			error = 11U;
 			break;
 		}
+		if (pending_start.active || !app_state_is_startable(status.state) ||
+		    (status.fault != FAULT_NONE)) {
+			error = HOST_ERR_STATE_REJECTED;
+			break;
+		}
 		if (!status.sensors.cover_closed) {
 			error = HOST_ERR_COVER_OPEN;
 			break;
@@ -458,27 +595,26 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 			error = HOST_ERR_MIST_SAFETY_LOCKED;
 			break;
 		}
-		if (mist_service_trigger_otp_reset() != 0) {
-			LOG_ERR("otp reset sequence failed before HOST_CMD_START");
+
+		/* 先停止加热以释放 PA7，随后启动 1000ms 非阻塞 OTP 复位脉冲。 */
+		(void)heat_control_stop();
+		if (mist_service_otp_reset_begin() != 0) {
+			LOG_ERR("otp reset begin failed before HOST_CMD_START");
 			error = HOST_ERR_OTP_RESET_FAILED;
 			break;
 		}
-		error = debug_service_authorize(cmd);
-		if (error) break;
-		app_context_get_status(&status);
-		if (status.fault != FAULT_NONE || !status.sensors.cover_closed ||
-			!status.mist.online || status.mist.low_water || status.mist.safety_locked) {
-			error = HOST_ERR_STATE_REJECTED;
-			break;
-		}
-		sm_evt.type = APP_EVT_START;
-		break;
+		pending_start.active = true;
+		pending_start.cmd = *cmd;
+		pending_start.deadline_ms = runtime_now_ms() + APP_OTP_RESET_HIGH_MS;
+		return;
 
 	case HOST_CMD_STOP:
+		app_pending_start_abort(HOST_ERR_STATE_REJECTED);
 		sm_evt.type = APP_EVT_STOP;
 		break;
 
 	case HOST_CMD_PAUSE:
+		app_pending_start_abort(HOST_ERR_STATE_REJECTED);
 		sm_evt.type = APP_EVT_PAUSE;
 		break;
 
@@ -491,18 +627,24 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		break;
 
 	case HOST_CMD_GET_STATUS:
-		if (!cmd->debug_session) host_comm_service_send_status(&status);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_status(&status);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_GET_CONFIG:
-		if (!cmd->debug_session) host_comm_service_send_config(&config);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_config(&config);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_GET_PID:
 		heat_control_get_pid(&pid);
-		if (!cmd->debug_session) host_comm_service_send_pid(&pid);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_pid(&pid);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
@@ -515,13 +657,17 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 
 		(void)settings_store_save_pid_delayed(&pid);
 		app_context_set_heat_pid(&pid);
-		if (!cmd->debug_session) host_comm_service_send_pid(&pid);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_pid(&pid);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_GET_PREHEAT_PID:
 		heat_control_get_preheat_pid(&pid);
-		if (!cmd->debug_session) host_comm_service_send_preheat_pid(&pid);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_preheat_pid(&pid);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
@@ -534,13 +680,17 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 
 		(void)settings_store_save_preheat_pid_delayed(&pid);
 		app_context_set_preheat_pid(&pid);
-		if (!cmd->debug_session) host_comm_service_send_preheat_pid(&pid);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_preheat_pid(&pid);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_GET_FAN_PID:
 		fan_control_get_pid(&pid);
-		if (!cmd->debug_session) host_comm_service_send_fan_pid(&pid);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_fan_pid(&pid);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
@@ -553,19 +703,24 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 
 		(void)settings_store_save_fan_pid_delayed(&pid);
 		app_context_set_fan_pid(&pid);
-		if (!cmd->debug_session) host_comm_service_send_fan_pid(&pid);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_fan_pid(&pid);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_GET_RUNTIME:
-		if (!cmd->debug_session) host_comm_service_send_runtime(&status);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_runtime(&status);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_ENTER_MAINTENANCE:
-		if ((status.state != TREATMENT_STATE_READY) &&
-		    (status.state != TREATMENT_STATE_PAUSED) &&
-		    (status.state != TREATMENT_STATE_DONE)) {
+		if (pending_start.active ||
+		    ((status.state != TREATMENT_STATE_READY) &&
+		     (status.state != TREATMENT_STATE_PAUSED) &&
+		     (status.state != TREATMENT_STATE_DONE))) {
 			error = 7U;
 			break;
 		}
@@ -574,28 +729,38 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 			break;
 		}
 
+		maintenance_pa5_limited = false;
 		maintenance_ctx.active = true;
+		if (!cmd->debug_session) {
+			app_context_heartbeat_touch();
+		}
 		app_maintenance_apply_outputs();
-		if (!cmd->debug_session) host_comm_service_send_maintenance(&maintenance_ctx);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_EXIT_MAINTENANCE:
 		maintenance_ctx.active = false;
 		app_maintenance_stop_outputs();
-		if (!cmd->debug_session) host_comm_service_send_maintenance(&maintenance_ctx);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_MANUAL_SET_FAN:
 		if ((!maintenance_ctx.active) || (cmd->data_len < 1U) ||
-		    (cmd->data[0] > AIR_LEVEL_HIGH)) {
+		    (cmd->data[0] > AIR_LEVEL_MAX)) {
 			error = 8U;
 			break;
 		}
 		maintenance_ctx.fan_level = (air_level_t)cmd->data[0];
 		app_maintenance_apply_outputs();
-		if (!cmd->debug_session) host_comm_service_send_maintenance(&maintenance_ctx);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
@@ -607,24 +772,31 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		}
 		maintenance_ctx.mist_level = (mist_level_t)cmd->data[0];
 		app_maintenance_apply_outputs();
-		if (!cmd->debug_session) host_comm_service_send_maintenance(&maintenance_ctx);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_MANUAL_SET_HEAT:
-		if ((!maintenance_ctx.active) || !app_parse_le16(cmd->data, cmd->data_len, &value16) ||
+		if ((!maintenance_ctx.active) ||
+		    !app_parse_le16(cmd->data, cmd->data_len, &value16) ||
 		    (value16 > 1000U)) {
 			error = 10U;
 			break;
 		}
 		maintenance_ctx.heat_output_permille = value16;
 		app_maintenance_apply_outputs();
-		if (!cmd->debug_session) host_comm_service_send_maintenance(&maintenance_ctx);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
 	case HOST_CMD_GET_MAINTENANCE:
-		if (!cmd->debug_session) host_comm_service_send_maintenance(&maintenance_ctx);
+		if (!cmd->debug_session) {
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+		}
 		app_command_ack(cmd, true, 0U);
 		return;
 
@@ -652,54 +824,36 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 	if (sm_evt.type == APP_EVT_FAULT_CLEAR) {
 		(void)fault_manager_clear();
 	}
-
-	if (sm_evt.type == APP_EVT_START) {
+	if (sm_evt.type == APP_EVT_RESUME) {
 		debug_release_hold = false;
-		app_context_set_remaining_sec(status.config.duration_sec);
-		treatment_official_started = false;
 	}
-	if (sm_evt.type == APP_EVT_RESUME) debug_release_hold = false;
 	if (sm_evt.type == APP_EVT_STOP) {
 		treatment_official_started = false;
-		if ((status.config.mode == TREATMENT_MODE_HOT) &&
-		    status.config.keep_warm_enabled) {
-			next_state = TREATMENT_STATE_KEEP_WARM;
-		}
-	}
-	if ((sm_evt.type == APP_EVT_FAULT_CLEAR) && status.config.keep_warm_enabled) {
-		next_state = TREATMENT_STATE_KEEP_WARM;
 	}
 
 	app_command_ack(cmd, true, 0U);
 	app_apply_state_transition(next_state);
 }
 
-/*
- * AppTask 是唯一的状态机入口线程。
- *
- * 它不做周期采样和闭环控制，而是专注做三件事：
- * 1. 消费系统事件
- * 2. 调用状态机判定是否允许状态迁移
- * 3. 触发状态迁移后的收尾动作和状态上报
- *
- * 这种拆法的目的，是把“决策”和“执行”分开，避免多个线程同时改状态。
- */
 /* Releasing a debug lease never hands running outputs to another controller. */
 static void app_debug_release(void)
 {
 	telemetry_status_t status;
+
+	app_pending_start_abort(DEBUG_ERR_OWNER);
 	app_context_get_status(&status);
 	debug_release_hold = true;
 	maintenance_ctx.active = false;
 	app_maintenance_stop_outputs();
 	safety_service_enter_safe_state(FAULT_NONE);
 	safety_service_acknowledge_resume(); /* clear automatic refill recovery */
-	if (status.state == TREATMENT_STATE_PREHEATING ||
-		status.state == TREATMENT_STATE_RUNNING_HOT ||
-		status.state == TREATMENT_STATE_RUNNING_COLD)
+	if ((status.state == TREATMENT_STATE_PREHEATING) ||
+	    (status.state == TREATMENT_STATE_RUNNING_HOT) ||
+	    (status.state == TREATMENT_STATE_RUNNING_COLD)) {
 		app_apply_state_transition(TREATMENT_STATE_PAUSED);
-	else if (status.state == TREATMENT_STATE_KEEP_WARM)
+	} else if (status.state == TREATMENT_STATE_KEEP_WARM) {
 		app_apply_state_transition(TREATMENT_STATE_READY);
+	}
 	debug_service_event(3, DEBUG_CMD_RELEASE, &status);
 	debug_service_release();
 }
@@ -707,29 +861,139 @@ static void app_debug_release(void)
 static void app_debug_poll(void)
 {
 	host_cmd_event_t cmd;
-	if (debug_service_expired()) app_debug_release();
-	if (!debug_service_take(&cmd)) return;
-	debug_command_error = 0;
+
+	if (debug_service_expired()) {
+		app_debug_release();
+	}
+	if (!debug_service_take(&cmd)) {
+		return;
+	}
+	debug_command_error = 0U;
 	if (cmd.command_id == DEBUG_CMD_ACQUIRE) {
-        /* Explicit debug takeover preserves the current treatment/maintenance.
-         * The debug lease immediately becomes the controlling heartbeat. */
-        debug_command_error = debug_service_acquire(cmd.debug_session);
+		/* Explicit debug takeover preserves the current treatment/maintenance.
+		 * The debug lease immediately becomes the controlling heartbeat. */
+		debug_command_error = debug_service_acquire(cmd.debug_session);
 	} else if (cmd.command_id == DEBUG_CMD_RELEASE) {
-		if (debug_service_is_owner(cmd.debug_session)) app_debug_release();
-		else debug_command_error = DEBUG_ERR_OWNER;
-	} else app_handle_host_command(&cmd);
+		if (debug_service_is_owner(cmd.debug_session)) {
+			app_debug_release();
+		} else {
+			debug_command_error = DEBUG_ERR_OWNER;
+		}
+	} else {
+		app_handle_host_command(&cmd);
+		/* 异步 OTP 启动中的 START 命令将在 1000ms 到期或中止时再回报完成。 */
+		if (pending_start.active &&
+		    (pending_start.cmd.debug_session == cmd.debug_session) &&
+		    (pending_start.cmd.debug_sequence == cmd.debug_sequence)) {
+			return;
+		}
+	}
 	debug_service_complete(&cmd, debug_command_error);
 }
 
-static void app_task_entry(void *a)
+static void app_handle_event(const app_event_t *evt)
+{
+	switch (evt->type) {
+	case APP_EVT_HOST_CMD:
+		app_handle_host_command(&evt->data.host_cmd);
+		break;
+
+	case APP_EVT_FAULT:
+	{
+		telemetry_status_t fault_status;
+
+		app_pending_start_abort(HOST_ERR_STATE_REJECTED);
+		app_context_get_status(&fault_status);
+		if ((fault_status.state == TREATMENT_STATE_FAULT) &&
+		    (fault_status.fault == evt->data.fault)) {
+			break;
+		}
+		fault_manager_raise(evt->data.fault);
+		app_context_get_status(&fault_status);
+		debug_service_event(2, evt->data.fault, &fault_status);
+		app_apply_state_transition(TREATMENT_STATE_FAULT);
+		break;
+	}
+
+	case APP_EVT_MIST_STATUS:
+		app_publish_status_snapshot();
+		break;
+
+	case APP_EVT_TREATMENT_DONE:
+	{
+		telemetry_status_t status;
+		bool accepted = false;
+		treatment_state_t next;
+
+		if (debug_release_hold) {
+			break;
+		}
+
+		app_context_get_status(&status);
+		next = treatment_sm_handle_event(status.state, evt, &status, &accepted);
+		if (accepted) {
+			app_apply_state_transition_ex(next, true);
+		}
+		break;
+	}
+
+	case APP_EVT_HEARTBEAT_TIMEOUT:
+	case APP_EVT_PAUSE:
+	case APP_EVT_RESUME:
+	case APP_EVT_PREHEAT_READY:
+	{
+		telemetry_status_t status;
+		bool accepted = false;
+		treatment_state_t next;
+
+		if ((evt->type == APP_EVT_RESUME) && debug_release_hold) {
+			break;
+		}
+
+		app_context_get_status(&status);
+		next = treatment_sm_handle_event(status.state, evt, &status, &accepted);
+		if (accepted) {
+			app_apply_state_transition(next);
+		}
+		if (evt->type == APP_EVT_PREHEAT_READY) {
+			preheat_ready_pending = false;
+		}
+		break;
+	}
+
+	default:
+		break;
+	}
+}
+
+static void app_events_drain(void)
 {
 	app_event_t evt;
+
+	while (app_event_poll(&evt) == 0) {
+		app_handle_event(&evt);
+	}
+}
+
+static void app_self_test_poll(uint32_t now_ms)
+{
 	treatment_config_t config;
 
-	ARG_UNUSED(a);
+	if (!self_test_state.active) {
+		return;
+	}
+	if ((int32_t)(now_ms - self_test_state.deadline_ms) < 0) {
+		return;
+	}
 
-	app_context_set_state(TREATMENT_STATE_SELF_TEST);
-	vTaskDelay(pdMS_TO_TICKS(100));
+	self_test_state.active = false;
+	if (app_context_get_fault() != FAULT_NONE) {
+		LOG_ERR("self-test detected fault=%u, entering FAULT",
+			(unsigned int)app_context_get_fault());
+		app_apply_state_transition(TREATMENT_STATE_FAULT);
+		return;
+	}
+
 	app_context_get_config(&config);
 	LOG_INF("boot config: keep_warm=%u mode=%u, next_state=%u",
 		config.keep_warm_enabled ? 1U : 0U, (uint8_t)config.mode,
@@ -737,91 +1001,8 @@ static void app_task_entry(void *a)
 					   (uint8_t)TREATMENT_STATE_READY);
 	app_apply_state_transition(config.keep_warm_enabled ?
 				   TREATMENT_STATE_KEEP_WARM : TREATMENT_STATE_READY);
-
-	while (true) {
-		app_debug_poll();
-		if (app_event_wait(&evt, pdMS_TO_TICKS(10)) != 0) {
-			continue;
-		}
-
-		switch (evt.type) {
-		case APP_EVT_HOST_CMD:
-			app_handle_host_command(&evt.data.host_cmd);
-			break;
-
-		case APP_EVT_FAULT:
-			fault_manager_raise(evt.data.fault);
-			telemetry_status_t fault_status;
-			app_context_get_status(&fault_status);
-			debug_service_event(2, evt.data.fault, &fault_status);
-			app_apply_state_transition(TREATMENT_STATE_FAULT);
-			break;
-
-		case APP_EVT_MIST_STATUS:
-			app_publish_status_snapshot();
-			break;
-
-		case APP_EVT_TREATMENT_DONE:
-		{
-			telemetry_status_t status;
-			bool keep_warm;
-			/* A completion queued before debug disconnect must not restart
-			 * keep-warm outputs after the lease has been released. */
-			if (debug_release_hold) break;
-
-			app_context_get_status(&status);
-			keep_warm = (status.config.mode == TREATMENT_MODE_HOT) &&
-				    status.config.keep_warm_enabled;
-			suppress_keep_warm_started_event = keep_warm;
-			app_apply_state_transition(keep_warm ? TREATMENT_STATE_KEEP_WARM :
-							      TREATMENT_STATE_DONE);
-			suppress_keep_warm_started_event = false;
-			if (treatment_official_started) {
-				app_send_treatment_event(HOST_TREATMENT_EVT_FINISHED);
-			}
-			treatment_official_started = false;
-			if (keep_warm) {
-				app_send_treatment_event(HOST_TREATMENT_EVT_KEEP_WARM_STARTED);
-			}
-			break;
-		}
-
-		case APP_EVT_HEARTBEAT_TIMEOUT:
-		case APP_EVT_PAUSE:
-		case APP_EVT_RESUME:
-		case APP_EVT_PREHEAT_READY: {
-			telemetry_status_t status;
-			bool accepted;
-			treatment_state_t next;
-			if (evt.type == APP_EVT_RESUME && debug_release_hold) break;
-
-			app_context_get_status(&status);
-			next = treatment_sm_handle_event(status.state, &evt, &status, &accepted);
-			if (accepted) {
-				app_apply_state_transition(next);
-			}
-			if (evt.type == APP_EVT_PREHEAT_READY) {
-				/* A temperature dip can reject this event. Permit the control
-				 * task to submit again after the next threshold crossing. */
-				taskENTER_CRITICAL();
-				preheat_ready_pending = false;
-				taskEXIT_CRITICAL();
-			}
-			break;
-		}
-
-		default:
-			break;
-		}
-	}
 }
 
-/*
- * 采样阶段：只负责从硬件服务中读取现场输入，并写回全局上下文。
- *
- * 这里不做控制决策，目的就是把“读输入”和“算输出”拆成两个阶段，
- * 让控制逻辑总是基于一份相对完整、刚更新过的输入快照运行。
- */
 static void app_run_sensor_phase(void)
 {
 	sensor_snapshot_t snapshot;
@@ -831,17 +1012,52 @@ static void app_run_sensor_phase(void)
 	}
 }
 
-/*
- * 控制阶段：根据当前状态驱动风机、雾化和加热。
- *
- * 这是系统闭环控制最核心的一段逻辑：
- * - 运行热疗模式时执行 PID 与 TRIAC 输出
- * - 运行冷疗模式时停止加热但保持风机/雾化
- * - 非运行态时关闭或释放执行器
- * - 倒计时结束时不直接改状态，而是投递 APP_EVT_TREATMENT_DONE 给 AppTask
- *
- * 这样做的好处是：周期任务只负责“发现治疗结束”，状态迁移仍由 AppTask 收口。
- */
+static void app_control_sync_diag(void)
+{
+	heat_control_diag_t heat_diag;
+	fan_control_diag_t fan_diag;
+
+	heat_control_get_diag(&heat_diag);
+	app_context_set_heat_diag(&heat_diag);
+	fan_control_get_diag(&fan_diag);
+	app_context_set_fan_diag(&fan_diag);
+}
+
+static void app_control_report_heat_fault(fault_code_t heat_fault)
+{
+	app_event_t evt = {
+		.type = APP_EVT_FAULT,
+		.data.fault = heat_fault,
+	};
+
+	safety_service_enter_safe_state(heat_fault);
+	(void)app_event_submit(&evt);
+}
+
+static void app_control_tick_countdown(uint32_t delta_ms, uint32_t *subsec_ms,
+				       bool *treatment_done_pending)
+{
+	*subsec_ms += delta_ms;
+	if (*subsec_ms < 1000U) {
+		return;
+	}
+
+	uint32_t remaining = app_context_get_remaining_sec();
+
+	*subsec_ms -= 1000U;
+	if (remaining > 0U) {
+		remaining--;
+		app_context_set_remaining_sec(remaining);
+	}
+	if ((remaining == 0U) && !(*treatment_done_pending)) {
+		app_event_t evt = { .type = APP_EVT_TREATMENT_DONE };
+
+		if (app_event_submit(&evt) == 0) {
+			*treatment_done_pending = true;
+		}
+	}
+}
+
 static void app_run_control_phase(void)
 {
 	static uint32_t last_tick_ms;
@@ -849,51 +1065,46 @@ static void app_run_control_phase(void)
 	static bool treatment_done_pending;
 	telemetry_status_t status;
 	fault_code_t heat_fault;
-	heat_control_diag_t heat_diag;
-	fan_control_diag_t fan_diag;
 	uint32_t now_ms = runtime_now_ms();
 	uint32_t delta_ms = (last_tick_ms == 0U) ? APP_CONTROL_PERIOD_MS : (now_ms - last_tick_ms);
 
 	last_tick_ms = now_ms;
+	if (pending_start.active) {
+		/* START 前 OTP 复位期间暂停控制输出，避免覆盖 PA7 高电平。 */
+		return;
+	}
+
 	app_context_get_status(&status);
 	if (debug_service_expired()) {
 		safety_service_enter_safe_state(FAULT_NONE);
+		app_control_sync_diag();
 		return;
 	}
 
 	if ((status.fault != FAULT_NONE) || (status.state == TREATMENT_STATE_FAULT)) {
-		app_maintenance_stop_outputs();
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
+		safety_service_enter_safe_state(FAULT_NONE);
+		app_control_sync_diag();
 		return;
 	}
 
-	/*
-	 * 使用最新的原始盖子电平做控制输出的最终联锁。安全服务负责 100 ms 防抖和
-	 * 状态机暂停；这里负责堵住防抖完成、暂停事件入队和 AppTask 处理之间的窗口，
-	 * 防止同一控制周期把刚停止的风机、雾化或加热重新启动。
-	 */
-	if (!status.sensors.cover_closed &&
-	    ((status.state == TREATMENT_STATE_PREHEATING) ||
-	     (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-	     (status.state == TREATMENT_STATE_RUNNING_COLD) ||
-	     (status.state == TREATMENT_STATE_PAUSED))) {
+	/* 原始开盖电平硬联锁：不等 1000ms 防抖结束即切断全部执行器。 */
+	if (!status.sensors.cover_closed && app_state_is_session(status.state)) {
 		safety_service_enter_safe_state(FAULT_NONE);
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
+		app_control_sync_diag();
 		return;
 	}
 
 	if (status.maintenance.active) {
-		app_maintenance_apply_outputs();
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
+		if (!app_context_heartbeat_alive(now_ms)) {
+			LOG_WRN("maintenance heartbeat timeout, stopping manual outputs");
+			maintenance_ctx.active = false;
+			app_maintenance_stop_outputs();
+			(void)host_comm_service_send_maintenance(&maintenance_ctx);
+			app_control_sync_diag();
+			return;
+		}
+		app_maintenance_drive_outputs(&status.maintenance, &status.sensors);
+		app_control_sync_diag();
 		return;
 	}
 
@@ -902,112 +1113,61 @@ static void app_run_control_phase(void)
 		subsec_ms = 0U;
 		treatment_done_pending = false;
 		fan_control_step(&status);
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
-		/* The mist board defines LOW as the 30% preheat output. */
-		mist_service_set_desired(true, MIST_LEVEL_UI_LOW);
+		/* Preheat without mist; treatment enables the configured level. */
+		mist_service_set_desired(false, MIST_LEVEL_UI_OFF);
 		heat_fault = heat_control_step(&status);
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
+		app_control_sync_diag();
 		if (heat_fault != FAULT_NONE) {
-			app_event_t evt = {
-				.type = APP_EVT_FAULT,
-				.data.fault = heat_fault,
-			};
-
-			(void)app_event_submit(&evt);
+			app_control_report_heat_fault(heat_fault);
+			break;
 		}
-		if (status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
-		    APP_HEAT_FULL_POWER_BELOW_DECI_C) {
-			app_event_t evt = { .type = APP_EVT_PREHEAT_READY };
-
-			taskENTER_CRITICAL();
-			if (!preheat_ready_pending && (app_event_submit(&evt) == 0)) {
-				preheat_ready_pending = true;
+		if ((status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
+		     APP_HEAT_FULL_POWER_BELOW_DECI_C) ||
+		    (status.sensors.ntc_deci_c[BOARD_NTC_KETTLE] >=
+		     APP_HEAT_PREHEAT_POT_READY_DECI_C)) {
+			if (!preheat_ready_pending) {
+				app_event_t evt = { .type = APP_EVT_PREHEAT_READY };
+				if (app_event_submit(&evt) == 0) {
+					preheat_ready_pending = true;
+				}
 			}
-			taskEXIT_CRITICAL();
 		}
 		break;
 
 	case TREATMENT_STATE_RUNNING_HOT:
-		fan_control_step(&status);
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
-		mist_service_set_desired(true, status.config.mist_level);
+		mist_service_set_desired(status.config.mist_level != MIST_LEVEL_UI_OFF,
+					 status.config.mist_level);
 		heat_fault = heat_control_step(&status);
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
+		heat_control_get_diag(&status.heat_diag);
 		if (heat_fault != FAULT_NONE) {
-			app_event_t evt = {
-				.type = APP_EVT_FAULT,
-				.data.fault = heat_fault,
-			};
-
-			(void)app_event_submit(&evt);
+			app_control_sync_diag();
+			app_control_report_heat_fault(heat_fault);
+			break;
 		}
-		subsec_ms += delta_ms;
-		if (subsec_ms >= 1000U) {
-			uint32_t remaining = app_context_get_remaining_sec();
-
-			subsec_ms -= 1000U;
-			if (remaining > 0U) {
-				remaining--;
-				app_context_set_remaining_sec(remaining);
-			}
-			if ((remaining == 0U) && !treatment_done_pending) {
-				app_event_t evt = { .type = APP_EVT_TREATMENT_DONE };
-
-				if (app_event_submit(&evt) == 0) {
-					treatment_done_pending = true;
-				}
-			}
-		}
+		/* 先算热控再算风机，使风机解耦逻辑拿到本周期真实的加热输出状态。 */
+		fan_control_step(&status);
+		app_control_sync_diag();
+		app_control_tick_countdown(delta_ms, &subsec_ms, &treatment_done_pending);
 		break;
 
 	case TREATMENT_STATE_RUNNING_COLD:
 		fan_control_set_level(status.config.air_level);
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
-		mist_service_set_desired(true, status.config.mist_level);
+		mist_service_set_desired(status.config.mist_level != MIST_LEVEL_UI_OFF,
+					 status.config.mist_level);
 		heat_control_stop();
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
-		subsec_ms += delta_ms;
-		if (subsec_ms >= 1000U) {
-			uint32_t remaining = app_context_get_remaining_sec();
-
-			subsec_ms -= 1000U;
-			if (remaining > 0U) {
-				remaining--;
-				app_context_set_remaining_sec(remaining);
-			}
-			if ((remaining == 0U) && !treatment_done_pending) {
-				app_event_t evt = { .type = APP_EVT_TREATMENT_DONE };
-
-				if (app_event_submit(&evt) == 0) {
-					treatment_done_pending = true;
-				}
-			}
-		}
+		app_control_sync_diag();
+		app_control_tick_countdown(delta_ms, &subsec_ms, &treatment_done_pending);
 		break;
 
 	case TREATMENT_STATE_KEEP_WARM:
 		treatment_done_pending = false;
 		subsec_ms = 0U;
 		fan_control_stop();
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
 		mist_service_set_desired(false, MIST_LEVEL_UI_OFF);
 		heat_fault = heat_control_keep_warm_step(&status);
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
+		app_control_sync_diag();
 		if (heat_fault != FAULT_NONE) {
-			app_event_t evt = {
-				.type = APP_EVT_FAULT,
-				.data.fault = heat_fault,
-			};
-
-			(void)app_event_submit(&evt);
+			app_control_report_heat_fault(heat_fault);
 		}
 		break;
 
@@ -1015,31 +1175,13 @@ static void app_run_control_phase(void)
 		treatment_done_pending = false;
 		subsec_ms = 0U;
 		heat_control_stop();
-		heat_control_get_diag(&heat_diag);
-		app_context_set_heat_diag(&heat_diag);
 		mist_service_set_desired(false, MIST_LEVEL_UI_OFF);
-		if ((status.state == TREATMENT_STATE_READY) ||
-		    (status.state == TREATMENT_STATE_PAUSED) ||
-		    (status.state == TREATMENT_STATE_DONE) ||
-		    (status.state == TREATMENT_STATE_FAULT)) {
-			fan_control_stop();
-		}
-		fan_control_get_diag(&fan_diag);
-		app_context_set_fan_diag(&fan_diag);
+		fan_control_stop();
+		app_control_sync_diag();
 		break;
 	}
 }
 
-/*
- * 安全阶段：轮询安全服务，把结果转换成统一事件。
- *
- * 安全服务本身负责“判定”，这里负责“转发”：
- * - 故障 -> APP_EVT_FAULT
- * - 暂停 -> APP_EVT_PAUSE
- * - 恢复 -> APP_EVT_RESUME
- *
- * 这样状态变更仍回到 AppTask 中统一处理。
- */
 static void app_run_safety_phase(void)
 {
 	struct safety_result result = safety_service_poll();
@@ -1058,109 +1200,87 @@ static void app_run_safety_phase(void)
 	}
 }
 
-/*
- * 遥测阶段：统一执行周期上报。
- *
- * 遥测不是硬实时动作，因此没必要单独占一个线程栈。
- * 合并进 supervisor 后可以继续保持 500ms 周期，但显著减少线程数量。
- */
 static void app_run_telemetry_phase(void)
 {
-	telemetry_service_publish_now();
+	(void)telemetry_service_publish_now();
 }
 
-/*
- * 雾化板通信线程入口。
- *
- * 雾化板使用独立协议和处理循环，因此仍保留单独线程。
- * app_tasks 这一层只负责把它拉起，不介入它的内部通信细节。
- */
-static void mist_task_entry(void *a)
+void app_runtime_start(void)
 {
-	ARG_UNUSED(a);
+	uint32_t now_ms = runtime_now_ms();
 
-	mist_service_process_task();
+	memset(&pending_start, 0, sizeof(pending_start));
+	memset(&maintenance_ctx, 0, sizeof(maintenance_ctx));
+	maintenance_pa5_limited = false;
+	treatment_official_started = false;
+	preheat_ready_pending = false;
+	debug_release_hold = false;
+
+	app_context_set_state(TREATMENT_STATE_SELF_TEST);
+	self_test_state.active = true;
+	self_test_state.deadline_ms = now_ms + APP_SELF_TEST_MS;
+
+	loop_sched.next_sensor_ms = now_ms;
+	loop_sched.next_safety_ms = now_ms;
+	loop_sched.next_control_ms = now_ms;
+	loop_sched.next_telemetry_ms = now_ms;
+	loop_sched.next_debug_ms = now_ms;
 }
 
-/*
- * ControlSupervisorTask 合并了采样、控制、安全和遥测四类周期任务。
- *
- * 设计思路：
- * - 用一个 10ms 基准循环驱动所有周期逻辑
- * - 10ms 跑安全轮询
- * - 20ms 跑采样和控制
- * - 500ms 跑遥测
- *
- * 这样既保留了 RTOS 下的周期任务组织方式，又减少了线程数、栈占用和
- * app_context 的锁竞争，更适合当前这种“小而精”的控制系统。
- */
-static void control_supervisor_task_entry(void *a)
+void app_loop_step(void)
 {
-	TickType_t last_wake = xTaskGetTickCount();
-	uint32_t next_sensor_ms = 0U;
-	uint32_t next_control_ms = 0U;
-	uint32_t next_safety_ms = 0U;
-	uint32_t next_telemetry_ms = 0U;
-	uint32_t next_debug_ms = 0U;
+	uint32_t now_ms = runtime_now_ms();
 
-	ARG_UNUSED(a);
+	runtime_watchdog_feed();
 
-	while (true) {
-		uint32_t now_ms = runtime_now_ms();
+	/* 1. 高频非阻塞通信、调试与异步状态机 */
+	host_comm_poll();
+	mist_service_poll();
+	app_debug_poll();
+	app_self_test_poll(now_ms);
+	app_pending_start_poll(now_ms);
+	app_events_drain();
 
-		if ((int32_t)(now_ms - next_safety_ms) >= 0) {
-			app_run_safety_phase();
-			next_safety_ms = now_ms + APP_SAFETY_PERIOD_MS;
-		}
-
-		if ((int32_t)(now_ms - next_sensor_ms) >= 0) {
-			app_run_sensor_phase();
-			next_sensor_ms = now_ms + APP_SENSOR_PERIOD_MS;
-		}
-
-		if ((int32_t)(now_ms - next_control_ms) >= 0) {
-			app_run_control_phase();
-			next_control_ms = now_ms + APP_CONTROL_PERIOD_MS;
-		}
-
-		if ((int32_t)(now_ms - next_telemetry_ms) >= 0) {
-			app_run_telemetry_phase();
-			next_telemetry_ms = now_ms + APP_TELEMETRY_PERIOD_MS;
-		}
-
-		if ((int32_t)(now_ms - next_debug_ms) >= 0) {
-			debug_service_publish();
-			next_debug_ms = now_ms + 100U;
-		}
-		vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));
+	/* 2. 确定性周期控制流水线：采样 -> 安全 -> 立即落状态 -> 控制 -> 立即落状态 */
+	if ((int32_t)(now_ms - loop_sched.next_sensor_ms) >= 0) {
+		app_run_sensor_phase();
+		loop_sched.next_sensor_ms = now_ms + APP_SENSOR_PERIOD_MS;
 	}
+
+	if ((int32_t)(now_ms - loop_sched.next_safety_ms) >= 0) {
+		app_run_safety_phase();
+		app_events_drain();
+		loop_sched.next_safety_ms = now_ms + APP_SAFETY_PERIOD_MS;
+	}
+
+	if ((int32_t)(now_ms - loop_sched.next_control_ms) >= 0) {
+		app_run_control_phase();
+		app_events_drain();
+		loop_sched.next_control_ms = now_ms + APP_CONTROL_PERIOD_MS;
+	}
+
+	/* 3. 遥测上报与 SWD 调试快照发布 */
+	if ((int32_t)(now_ms - loop_sched.next_telemetry_ms) >= 0) {
+		app_run_telemetry_phase();
+		loop_sched.next_telemetry_ms = now_ms + APP_TELEMETRY_PERIOD_MS;
+	}
+
+	if ((int32_t)(now_ms - loop_sched.next_debug_ms) >= 0) {
+		debug_service_publish();
+		loop_sched.next_debug_ms = now_ms + APP_DEBUG_PUBLISH_PERIOD_MS;
+	}
+
+	/* 4. 后台非阻塞 I/O：EEPROM 写状态机、串口发送推进、调试日志排空 */
+	settings_store_poll();
+	(void)host_comm_tx_poll();
+	platform_log_poll();
 }
 
-/*
- * 创建并命名所有应用线程。
- *
- * 这里的优先级大致体现了任务重要性：
- * - ControlSupervisor 优先级更高，保证周期控制及时执行
- * - AppTask 次之，负责状态机与事件裁决
- * - HostComm/MistComm 负责通信，实时性要求略低
- *
- * 线程名会出现在调试器、日志或线程分析工具中，建议始终保留。
- */
-static void host_task_entry(void *argument)
+bool app_loop_has_immediate_work(void)
 {
-	(void)argument;
-	host_comm_rx_task();
-}
-
-int app_tasks_start(void)
-{
-	configASSERT(xTaskCreateStatic(app_task_entry, "AppTask", ARRAY_SIZE(app_task_stack),
-		NULL, 3, app_task_stack, &app_task_thread));
-	configASSERT(xTaskCreateStatic(host_task_entry, "HostComm", ARRAY_SIZE(host_rx_stack),
-		NULL, 2, host_rx_stack, &host_rx_thread));
-	configASSERT(xTaskCreateStatic(mist_task_entry, "MistComm", ARRAY_SIZE(mist_stack),
-		NULL, 2, mist_stack, &mist_thread));
-	configASSERT(xTaskCreateStatic(control_supervisor_task_entry, "Control", ARRAY_SIZE(supervisor_stack),
-		NULL, 4, supervisor_stack, &supervisor_thread));
-	return 0;
+	return host_comm_service_rx_pending() ||
+	       mist_service_has_pending_work() ||
+	       (app_event_pending_count() > 0U) ||
+	       platform_log_has_pending() ||
+	       (host_comm_tx_has_pending() && !host_comm_service_tx_busy());
 }

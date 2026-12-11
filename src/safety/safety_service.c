@@ -1,6 +1,7 @@
 #include "safety_service.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <nebulizer/app_config.h>
 #include <nebulizer/protocol_ids.h>
@@ -8,7 +9,6 @@
 #include <services/fan/fan_control.h>
 #include <services/heat/heat_control.h>
 #include <services/mist/mist_service.h>
-#include <services/sensors/sensor_snapshot.h>
 #include <src/app/app_context.h>
 #include <platform/runtime.h>
 #include <platform/log.h>
@@ -20,19 +20,13 @@ static struct {
 	bool mist_fault_logged;
 	bool mist_offline_logged;
 	bool outlet_overtemp_logged;
+	bool heartbeat_timeout_logged;
 } safety_log_state;
 
 /*
- * 盖子相关状态单独封装，是因为它需要：
- * - 原始采样值
- * - 防抖后的稳定值
- * - 变化标记
- * - 因盖子打开而触发的暂停锁存
- * - 因缺水而触发的暂停锁存
+ * 盖子与缺水恢复锁存状态（裸机主循环串行访问，无需互斥锁）。
  */
 static struct {
-	StaticSemaphore_t lock_storage;
-	SemaphoreHandle_t lock;
 	uint32_t cover_deadline_ms;
 	bool cover_debounce_pending;
 	bool cover_raw_closed;
@@ -50,19 +44,15 @@ struct cover_state_snapshot {
 	bool pause_latched;
 };
 
-/* 延时防抖回调：把原始值“提交”为稳定值。 */
 static void safety_service_cover_debounce_poll(void)
 {
+	if (!safety_cover_state.cover_debounce_pending ||
+	    (int32_t)(runtime_now_ms() - safety_cover_state.cover_deadline_ms) < 0) {
+		return;
+	}
 
-	xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
-    if (!safety_cover_state.cover_debounce_pending ||
-        (int32_t)(runtime_now_ms() - safety_cover_state.cover_deadline_ms) < 0) {
-        xSemaphoreGive(safety_cover_state.lock);
-        return;
-    }
-    safety_cover_state.cover_debounce_pending = false;
+	safety_cover_state.cover_debounce_pending = false;
 	if (!safety_cover_state.cover_raw_valid) {
-		xSemaphoreGive(safety_cover_state.lock);
 		return;
 	}
 
@@ -72,19 +62,15 @@ static void safety_service_cover_debounce_poll(void)
 		safety_cover_state.cover_debounced_valid = true;
 		safety_cover_state.cover_change_pending = true;
 	}
-	xSemaphoreGive(safety_cover_state.lock);
 }
 
-/* 输入原始盖子状态；如果检测到变化，则启动防抖计时。 */
 static void safety_service_cover_sample_raw(bool cover_closed)
 {
-	xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
 	if (!safety_cover_state.cover_raw_valid) {
 		safety_cover_state.cover_raw_closed = cover_closed;
 		safety_cover_state.cover_raw_valid = true;
 		safety_cover_state.cover_debounced_closed = cover_closed;
 		safety_cover_state.cover_debounced_valid = true;
-		xSemaphoreGive(safety_cover_state.lock);
 		return;
 	}
 
@@ -93,52 +79,58 @@ static void safety_service_cover_sample_raw(bool cover_closed)
 		safety_cover_state.cover_deadline_ms = runtime_now_ms() + APP_COVER_DEBOUNCE_MS;
 		safety_cover_state.cover_debounce_pending = true;
 	}
-	xSemaphoreGive(safety_cover_state.lock);
 }
 
-/* 读取一次当前防抖后的盖子状态快照，并消费 changed 标志。 */
 static struct cover_state_snapshot safety_service_cover_snapshot(void)
 {
-	safety_service_cover_debounce_poll();
 	struct cover_state_snapshot snapshot;
 
-	xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
+	safety_service_cover_debounce_poll();
 	snapshot.closed = safety_cover_state.cover_debounced_closed;
 	snapshot.changed = safety_cover_state.cover_change_pending;
 	snapshot.pause_latched = safety_cover_state.cover_pause_latched;
 	safety_cover_state.cover_change_pending = false;
-	xSemaphoreGive(safety_cover_state.lock);
-
 	return snapshot;
 }
 
-/* 设置“因为盖子打开而暂停”的锁存标志。 */
-static void safety_service_cover_set_pause_latched(bool active)
+static void safety_service_clear_latches(void)
 {
-	xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
-	safety_cover_state.cover_pause_latched = active;
-	xSemaphoreGive(safety_cover_state.lock);
+	safety_cover_state.cover_pause_latched = false;
+	safety_cover_state.mist_low_water_pause_latched = false;
 }
 
-/* 初始化互斥锁与防抖延时工作项。 */
-int safety_service_init(void)
+static bool safety_service_is_running(treatment_state_t state)
 {
-	safety_cover_state.lock = xSemaphoreCreateMutexStatic(&safety_cover_state.lock_storage);
-	configASSERT(safety_cover_state.lock != NULL);
+	return (state == TREATMENT_STATE_PREHEATING) ||
+	       (state == TREATMENT_STATE_RUNNING_HOT) ||
+	       (state == TREATMENT_STATE_RUNNING_COLD);
+}
 
-	return 0;
+static bool safety_service_is_treatment_session(treatment_state_t state)
+{
+	return safety_service_is_running(state) || (state == TREATMENT_STATE_PAUSED);
 }
 
 /*
- * 进入安全态时的统一执行器收口函数。
- *
- * 这一步是“动作层”的安全保护：
- * - 停止加热
- * - 停止雾化
- * - 停止风机
- *
- * 如果 reason 不是 FAULT_NONE，还会顺手把故障码写入上下文。
+ * 统一触发故障停机，并在状态尚未落入 FAULT 或故障码变化时向上报事件。
  */
+static void safety_service_raise_fault(struct safety_result *result,
+				       const telemetry_status_t *status,
+				       fault_code_t fault)
+{
+	safety_service_enter_safe_state(fault);
+	if ((status->fault != fault) || (status->state != TREATMENT_STATE_FAULT)) {
+		result->fault = fault;
+	}
+}
+
+int safety_service_init(void)
+{
+	memset(&safety_cover_state, 0, sizeof(safety_cover_state));
+	memset(&safety_log_state, 0, sizeof(safety_log_state));
+	return 0;
+}
+
 void safety_service_enter_safe_state(fault_code_t reason)
 {
 	heat_control_stop();
@@ -151,76 +143,67 @@ void safety_service_enter_safe_state(fault_code_t reason)
 	app_context_set_fault(reason);
 }
 
-/*
- * 安全轮询主函数。
- *
- * 这里把所有安全检查集中起来，输出的是“安全结果”，而不是直接做状态迁移。
- * 调用者（当前是 ControlSupervisorTask）会把结果转成 APP_EVT_FAULT /
- * APP_EVT_PAUSE / APP_EVT_RESUME，再交给 AppTask 统一处理。
- */
 struct safety_result safety_service_poll(void)
 {
 	struct safety_result result = { 0 };
 	telemetry_status_t status;
 	uint32_t now_ms = runtime_now_ms();
 	struct cover_state_snapshot cover;
+	bool heartbeat_ok;
+	bool running;
+	bool in_session;
 
 	app_context_get_status(&status);
 	safety_service_cover_sample_raw(status.sensors.cover_closed);
 	cover = safety_service_cover_snapshot();
 
-	if ((status.state == TREATMENT_STATE_BOOT) ||
-	    (status.state == TREATMENT_STATE_DONE)) {
-		safety_service_cover_set_pause_latched(false);
+	if (status.state == TREATMENT_STATE_BOOT) {
+		safety_service_clear_latches();
 		return result;
 	}
 
-	if ((status.state == TREATMENT_STATE_READY) ||
-	    (status.state == TREATMENT_STATE_FAULT)) {
-		safety_service_cover_set_pause_latched(false);
-		xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
-		safety_cover_state.mist_low_water_pause_latched = false;
-		xSemaphoreGive(safety_cover_state.lock);
+	heartbeat_ok = app_context_heartbeat_alive(now_ms);
+	running = safety_service_is_running(status.state);
+	in_session = safety_service_is_treatment_session(status.state);
+
+	/* 任何非治疗/非暂停态（含 READY/DONE/KEEP_WARM/FAULT）都必须清空恢复锁存。 */
+	if (!in_session) {
+		safety_service_clear_latches();
 	}
 
 	/* Record low water before the cover branch can return early. */
-	if (status.mist.low_water &&
-	    ((status.state == TREATMENT_STATE_PREHEATING) ||
-	     (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-	     (status.state == TREATMENT_STATE_RUNNING_COLD) ||
-	     (status.state == TREATMENT_STATE_PAUSED))) {
-		xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
+	if (status.mist.low_water && in_session) {
 		safety_cover_state.mist_low_water_pause_latched = true;
-		xSemaphoreGive(safety_cover_state.lock);
 	}
 
-	if (!app_context_heartbeat_alive(now_ms) &&
-	    ((status.state == TREATMENT_STATE_PREHEATING) ||
-	     (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-	     (status.state == TREATMENT_STATE_RUNNING_COLD))) {
-		LOG_WRN("host heartbeat timeout");
+	if (!heartbeat_ok && running) {
+		if (!safety_log_state.heartbeat_timeout_logged) {
+			LOG_WRN("host heartbeat timeout");
+			safety_log_state.heartbeat_timeout_logged = true;
+		}
 		safety_service_enter_safe_state(FAULT_NONE);
 		result.pause_requested = true;
 		return result;
 	}
+	if (heartbeat_ok) {
+		safety_log_state.heartbeat_timeout_logged = false;
+	}
 
 	/* Stainless pot water level interlock is temporarily disabled during bring-up. */
 
-	if (status.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] >= APP_OUTLET1_OVER_TEMP_FAULT_DECI_C) {
+	int16_t outlet1_temp = status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1];
+	int16_t outlet2_temp = status.sensors.ntc_deci_c[BOARD_NTC_OUTLET2];
+	int16_t max_outlet_temp = (outlet1_temp >= outlet2_temp) ? outlet1_temp : outlet2_temp;
+
+	if (max_outlet_temp >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C) {
 		if (!safety_log_state.outlet_overtemp_logged) {
-			LOG_ERR("outlet over temp: %d.%dC",
-				status.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] / 10,
-				abs(status.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] % 10));
+			LOG_ERR("outlet over temp: pb11=%d.%dC pb12=%d.%dC",
+				outlet1_temp / 10, abs(outlet1_temp % 10),
+				outlet2_temp / 10, abs(outlet2_temp % 10));
 			safety_log_state.outlet_overtemp_logged = true;
 		}
 
-		if (status.fault == FAULT_OVER_TEMP) {
-			safety_service_enter_safe_state(FAULT_OVER_TEMP);
-			return result;
-		}
-
-		safety_service_enter_safe_state(FAULT_OVER_TEMP);
-		result.fault = FAULT_OVER_TEMP;
+		safety_service_raise_fault(&result, &status, FAULT_OVER_TEMP);
 		return result;
 	}
 
@@ -234,17 +217,9 @@ struct safety_result safety_service_poll(void)
 		}
 	}
 
-	/*
-	 * 盖子联锁必须按稳定电平持续生效，不能只依赖一次 changed 边沿。
-	 * AppTask 通过消息队列异步切换到 PAUSED；在状态切换完成前，控制任务仍可能
-	 * 看到 RUNNING 并重新启动执行器。因此盖子打开期间持续强制安全停机，并在
-	 * 状态仍为 RUNNING 时重复请求暂停，队列短暂满时也不会丢失联锁。
-	 */
 	if (!cover.closed) {
-		if ((status.state == TREATMENT_STATE_PREHEATING) ||
-		    (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-		    (status.state == TREATMENT_STATE_RUNNING_COLD)) {
-			safety_service_cover_set_pause_latched(true);
+		if (running) {
+			safety_cover_state.cover_pause_latched = true;
 			safety_service_enter_safe_state(FAULT_NONE);
 			result.pause_requested = true;
 			return result;
@@ -261,7 +236,7 @@ struct safety_result safety_service_poll(void)
 		BOARD_NTC_KETTLE,
 	};
 
-	for (size_t idx = 0; idx < ARRAY_SIZE(safety_ntcs); ++idx) {
+	for (size_t idx = 0U; idx < ARRAY_SIZE(safety_ntcs); ++idx) {
 		size_t i = safety_ntcs[idx];
 		uint8_t bit = BIT(i);
 
@@ -271,12 +246,7 @@ struct safety_result safety_service_poll(void)
 				safety_log_state.ntc_open_mask |= bit;
 			}
 
-			if (status.fault == FAULT_SENSOR_NTC_OPEN) {
-				return result;
-			}
-
-			safety_service_enter_safe_state(FAULT_SENSOR_NTC_OPEN);
-			result.fault = FAULT_SENSOR_NTC_OPEN;
+			safety_service_raise_fault(&result, &status, FAULT_SENSOR_NTC_OPEN);
 			return result;
 		}
 
@@ -288,49 +258,28 @@ struct safety_result safety_service_poll(void)
 				safety_log_state.ntc_short_mask |= bit;
 			}
 
-			if (status.fault == FAULT_SENSOR_NTC_SHORT) {
-				return result;
-			}
-
-			safety_service_enter_safe_state(FAULT_SENSOR_NTC_SHORT);
-			result.fault = FAULT_SENSOR_NTC_SHORT;
+			safety_service_raise_fault(&result, &status, FAULT_SENSOR_NTC_SHORT);
 			return result;
 		}
 
 		safety_log_state.ntc_short_mask &= ~bit;
 	}
 
-	if (status.mist.low_water) {
-		xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
-		safety_cover_state.mist_low_water_pause_latched = true;
-		xSemaphoreGive(safety_cover_state.lock);
-
-		if ((status.state == TREATMENT_STATE_PREHEATING) ||
-		    (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-		    (status.state == TREATMENT_STATE_RUNNING_COLD)) {
-			LOG_WRN("mist low water, pausing treatment");
-			safety_service_enter_safe_state(FAULT_NONE);
-			result.pause_requested = true;
-			return result;
-		}
+	if (status.mist.low_water && running) {
+		LOG_WRN("mist low water, pausing treatment");
+		safety_service_enter_safe_state(FAULT_NONE);
+		result.pause_requested = true;
+		return result;
 	}
 
 	if ((status.mist.fault_code != 0U) && (status.mist.fault_code != MIST_FAULT_LOW_WATER) &&
-	    ((status.state == TREATMENT_STATE_PREHEATING) ||
-	     (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-	     (status.state == TREATMENT_STATE_RUNNING_COLD) ||
-	     (status.state == TREATMENT_STATE_PAUSED))) {
+	    in_session) {
 		if (!safety_log_state.mist_fault_logged) {
 			LOG_ERR("mist board fault: %u", status.mist.fault_code);
 			safety_log_state.mist_fault_logged = true;
 		}
 
-		if (status.fault == FAULT_MIST_BOARD_FAULT) {
-			return result;
-		}
-
-		safety_service_enter_safe_state(FAULT_MIST_BOARD_FAULT);
-		result.fault = FAULT_MIST_BOARD_FAULT;
+		safety_service_raise_fault(&result, &status, FAULT_MIST_BOARD_FAULT);
 		return result;
 	}
 
@@ -338,38 +287,26 @@ struct safety_result safety_service_poll(void)
 
 	if (((status.state == TREATMENT_STATE_READY) ||
 	     (status.state == TREATMENT_STATE_CONFIGURING) ||
-	     (status.state == TREATMENT_STATE_PREHEATING) ||
-	     (status.state == TREATMENT_STATE_RUNNING_HOT) ||
-	     (status.state == TREATMENT_STATE_RUNNING_COLD) ||
-	     (status.state == TREATMENT_STATE_PAUSED)) &&
+	     in_session) &&
 	    !status.mist.online &&
-	    (status.mist.consecutive_failures > 0U)) {
+	    (status.mist.consecutive_failures >= APP_MIST_OFFLINE_FAILURE_THRESHOLD)) {
 		if (!safety_log_state.mist_offline_logged) {
 			LOG_ERR("mist board offline");
 			safety_log_state.mist_offline_logged = true;
 		}
 
-		if (status.fault == FAULT_MIST_BOARD_OFFLINE) {
-			return result;
-		}
-
-		safety_service_enter_safe_state(FAULT_MIST_BOARD_OFFLINE);
-		result.fault = FAULT_MIST_BOARD_OFFLINE;
+		safety_service_raise_fault(&result, &status, FAULT_MIST_BOARD_OFFLINE);
 		return result;
 	}
 
 	safety_log_state.mist_offline_logged = false;
 
-	/* Keep the recovery latch until AppTask actually accepts RESUME. A full
-	 * event queue or a temporarily rejected event must not lose recovery. */
-	xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
 	/* Closing a lid that was opened during treatment must not resume by
 	 * itself. Only the separately latched low-water refill flow may resume. */
-	bool recovery_pending = safety_cover_state.mist_low_water_pause_latched;
-	xSemaphoreGive(safety_cover_state.lock);
-	if (recovery_pending && (status.state == TREATMENT_STATE_PAUSED) &&
+	if (safety_cover_state.mist_low_water_pause_latched &&
+	    (status.state == TREATMENT_STATE_PAUSED) &&
 	    cover.closed && status.sensors.cover_closed &&
-	    app_context_heartbeat_alive(now_ms) &&
+	    heartbeat_ok &&
 	    (status.fault == FAULT_NONE) && status.mist.online &&
 	    !status.mist.low_water && !status.mist.safety_locked &&
 	    (status.mist.fault_code == 0U)) {
@@ -381,9 +318,6 @@ struct safety_result safety_service_poll(void)
 
 void safety_service_acknowledge_resume(void)
 {
-	xSemaphoreTake(safety_cover_state.lock, portMAX_DELAY);
-	safety_cover_state.cover_pause_latched = false;
-	safety_cover_state.mist_low_water_pause_latched = false;
-	xSemaphoreGive(safety_cover_state.lock);
+	safety_service_clear_latches();
 	LOG_INF("water/cover interlocks cleared, continuing remaining treatment");
 }

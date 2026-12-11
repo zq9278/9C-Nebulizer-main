@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useMemo } from "react";
-import { SampleBuffer, type Channel } from "@workbench/core";
+import { SampleBuffer, type Channel, type Sample } from "@workbench/core";
 import "./chart.css";
 export interface TimeSeriesChartProps {
   buffer: SampleBuffer;
@@ -8,7 +8,28 @@ export interface TimeSeriesChartProps {
   onExport?: () => void;
   onClear?: () => void;
   storageKey?: string;
+  defaultHidden?: string[];
   emptyText?: string;
+}
+function clampZoomFactor(factor: number) {
+  return Math.max(0.02, Math.min(100, factor));
+}
+function nearestSample(points: Sample[], time: number): Sample | undefined {
+  if (!points.length) return undefined;
+  let lo = 0,
+    hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].time < time) lo = mid + 1;
+    else hi = mid;
+  }
+  if (
+    lo > 0 &&
+    Math.abs(points[lo - 1].time - time) <= Math.abs(points[lo].time - time)
+  ) {
+    return points[lo - 1];
+  }
+  return points[lo];
 }
 /** Generic time series viewer. Times in seconds, values in declared units. */
 export function TimeSeriesChart({
@@ -18,17 +39,21 @@ export function TimeSeriesChart({
   onExport,
   onClear,
   storageKey,
+  defaultHidden,
   emptyText = "等待采样数据",
 }: TimeSeriesChartProps) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState([800, 450]);
   const [hidden, setHidden] = useState<string[]>(() => {
     try {
-      return JSON.parse(
-        localStorage.getItem(storageKey || "chart/visibility") || "[]",
-      );
+      const raw = localStorage.getItem(storageKey || "chart/visibility");
+      if (raw === null) return defaultHidden ? [...defaultHidden] : [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string")
+        : [];
     } catch {
-      return [];
+      return defaultHidden ? [...defaultHidden] : [];
     }
   });
   const [range, setRange] = useState<[number, number] | null>(null),
@@ -51,8 +76,20 @@ export function TimeSeriesChart({
     Math.max(0, endTime - windowSec),
     Math.max(windowSec, endTime),
   ];
-  const visible = channels.filter((c) => !hidden.includes(c.id)),
-    units = [...new Set(visible.map((c) => c.unit))];
+  const visible = useMemo(
+    () => channels.filter((c) => !hidden.includes(c.id)),
+    [channels, hidden],
+  );
+  const units = useMemo(
+    () => [...new Set(visible.map((c) => c.unit))],
+    [visible],
+  );
+  const left = 64,
+    right = units.length > 1 ? 70 : 24,
+    top = 24,
+    bottom = 38;
+  const plotW = Math.max(1, size[0] - left - right);
+  const plotH = Math.max(1, size[1] - top - bottom);
   const pointRevision =
     current[1] - current[0] > 1800 ? Math.floor(revision / 10) : revision;
   const points = useMemo(
@@ -62,14 +99,18 @@ export function TimeSeriesChart({
         current[1],
         visible.map((c) => c.id),
       ),
-    [buffer, current[0], current[1], pointRevision, hidden, channels],
+    [buffer, current[0], current[1], pointRevision, visible],
   );
   useEffect(() => {
     const el = canvas.current;
     if (!el) return;
-    const observer = new ResizeObserver(([entry]) =>
-      setSize([entry.contentRect.width, entry.contentRect.height]),
-    );
+    const observer = new ResizeObserver(([entry]) => {
+      const w = Math.round(entry.contentRect.width);
+      const h = Math.round(entry.contentRect.height);
+      if (w > 0 && h > 0) {
+        setSize((prev) => (prev[0] === w && prev[1] === h ? prev : [w, h]));
+      }
+    });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
@@ -92,36 +133,32 @@ export function TimeSeriesChart({
       if (e.ctrlKey)
         setYView((v) => ({
           ...v,
-          factor: Math.max(
-            0.02,
-            Math.min(100, v.factor * (e.deltaY > 0 ? 1.2 : 1 / 1.2)),
-          ),
+          factor: clampZoomFactor(v.factor * (e.deltaY > 0 ? 1.2 : 1 / 1.2)),
         }));
       else
         zoom(
           e.deltaY > 0 ? 1.2 : 1 / 1.2,
-          Math.max(0, Math.min(1, (e.offsetX - 64) / (size[0] - 128))),
+          Math.max(0, Math.min(1, (e.offsetX - left) / plotW)),
         );
     };
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
-  }, [current[0], current[1], size[0]]);
+  }, [current[0], current[1], left, plotW]);
   useEffect(() => {
     const el = canvas.current;
     if (!el) return;
-    const [width, height] = size,
-      dpr = devicePixelRatio || 1;
-    el.width = width * dpr;
-    el.height = height * dpr;
-    const ctx = el.getContext("2d")!;
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
-    const left = 64,
-      right = units.length > 1 ? 70 : 24,
-      top = 24,
-      bottom = 38,
-      w = width - left - right,
+    const [width, height] = size;
+    const w = width - left - right,
       h = height - top - bottom;
+    if (width <= 0 || height <= 0 || w <= 0 || h <= 0) return;
+    const dpr = devicePixelRatio || 1;
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (el.width !== targetW) el.width = targetW;
+    if (el.height !== targetH) el.height = targetH;
+    const ctx = el.getContext("2d")!;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
     const scales = new Map<string, [number, number]>();
     for (const unit of units) {
       const ids = visible.filter((c) => c.unit === unit).map((c) => c.id);
@@ -131,20 +168,20 @@ export function TimeSeriesChart({
         for (const id of ids) {
           const v = p.values[id];
           if (Number.isFinite(v)) {
-            lo = Math.min(lo, v);
-            hi = Math.max(hi, v);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
           }
         }
       if (!Number.isFinite(lo)) {
         lo = 0;
         hi = 100;
       }
-      let span = Math.max(hi - lo, 1) * 1.2 * yView.factor;
+      const span = Math.max(hi - lo, 1) * 1.2 * yView.factor;
       const center = (lo + hi) / 2 + yView.offset * span;
       scales.set(unit, [center - span / 2, center + span / 2]);
     }
-    const x = (time: number) =>
-      left + ((time - current[0]) / (current[1] - current[0])) * w;
+    const timeSpan = Math.max(1e-6, current[1] - current[0]);
+    const x = (time: number) => left + ((time - current[0]) / timeSpan) * w;
     ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
     ctx.lineWidth = 1;
     for (let i = 0; i <= 5; i++) {
@@ -167,7 +204,7 @@ export function TimeSeriesChart({
       ctx.fillStyle = "#8293a2";
       ctx.textAlign = "center";
       ctx.fillText(
-        (current[0] + ((current[1] - current[0]) * i) / 5).toFixed(1) + "s",
+        (current[0] + (timeSpan * i) / 5).toFixed(1) + "s",
         left + (w * i) / 5,
         height - 12,
       );
@@ -215,7 +252,7 @@ export function TimeSeriesChart({
         ctx.fill();
       }
     }
-    if (hover) {
+    if (hover && hover.x >= left && hover.x <= left + w) {
       ctx.strokeStyle = "#71899b";
       ctx.setLineDash([3, 4]);
       ctx.beginPath();
@@ -225,16 +262,16 @@ export function TimeSeriesChart({
       ctx.setLineDash([]);
     }
     ctx.restore();
-  }, [size, revision, hidden, range, windowSec, yView, hover, channels]);
+  }, [size, points, visible, units, left, right, current[0], current[1], yView, hover]);
   const hoverTime = hover
     ? current[0] +
-      ((hover.x - 64) / (size[0] - 134)) * (current[1] - current[0])
+      (Math.max(0, Math.min(1, (hover.x - left) / plotW))) *
+        (current[1] - current[0])
     : null;
-  let inspected = latest;
-  if (hoverTime !== null && points.length)
-    inspected = points.reduce((a, b) =>
-      Math.abs(b.time - hoverTime) < Math.abs(a.time - hoverTime) ? b : a,
-    );
+  const inspected =
+    hoverTime !== null && points.length
+      ? nearestSample(points, hoverTime)
+      : latest;
   return (
     <div className="wb-chart">
       <div className="wb-chart-toolbar">
@@ -256,13 +293,18 @@ export function TimeSeriesChart({
           <button onClick={() => zoom(0.75)}>横轴＋</button>
           <button onClick={() => zoom(4 / 3)}>横轴－</button>
           <button
-            onClick={() => setYView((v) => ({ ...v, factor: v.factor * 0.75 }))}
+            onClick={() =>
+              setYView((v) => ({ ...v, factor: clampZoomFactor(v.factor * 0.75) }))
+            }
           >
             纵轴＋
           </button>
           <button
             onClick={() =>
-              setYView((v) => ({ ...v, factor: (v.factor * 4) / 3 }))
+              setYView((v) => ({
+                ...v,
+                factor: clampZoomFactor((v.factor * 4) / 3),
+              }))
             }
           >
             纵轴－
@@ -335,12 +377,11 @@ export function TimeSeriesChart({
             const d = dragging.current;
             if (d) {
               const dx =
-                ((e.clientX - d.x) / (size[0] - 134)) *
-                (d.range[1] - d.range[0]);
+                ((e.clientX - d.x) / plotW) * (d.range[1] - d.range[0]);
               setRange([d.range[0] - dx, d.range[1] - dx]);
               setYView((v) => ({
                 ...v,
-                offset: d.offset + (e.clientY - d.y) / (size[1] - 62),
+                offset: d.offset + (e.clientY - d.y) / plotH,
               }));
             }
           }}
@@ -361,9 +402,9 @@ export function TimeSeriesChart({
             <small>连接设备后，采样数据会显示在这里</small>
           </div>
         )}
-        {hover && buffer.length > 0 && (
+        {hover && buffer.length > 0 && inspected && (
           <div className="wb-chart-cursor">
-            {inspected?.time.toFixed(2)} s · {range ? "历史视图" : "实时视图"}
+            {inspected.time.toFixed(2)} s · {range ? "历史视图" : "实时视图"}
           </div>
         )}
       </div>

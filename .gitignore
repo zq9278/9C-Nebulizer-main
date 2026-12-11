@@ -31,4 +31,6 @@ venv/
 *.swo
 
 # Local notes / prompt drafts
+crt/*private*.pem
+records/
 提示词.txt

@@ -10,6 +10,7 @@ export interface Sample {
   values: Record<string, number>;
 }
 export interface LogEntry {
+  id?: number;
   time: string;
   level: "info" | "error" | "event";
   message: string;
@@ -64,6 +65,7 @@ export class SampleBuffer {
   }
   /** Min/max buckets preserve narrow spikes, without copying the full history. */
   visible(from: number, to: number, keys: string[], budget = 2400): Sample[] {
+    if (this.count === 0) return [];
     let lo = 0,
       hi = this.count;
     while (lo < hi) {
@@ -86,17 +88,28 @@ export class SampleBuffer {
     );
     const indices = new Set<number>();
     for (let i = start; i < end; i += step) {
+      const limit = Math.min(end, i + step);
       indices.add(i);
-      indices.add(Math.min(end - 1, i + step - 1));
+      indices.add(limit - 1);
       for (const key of keys) {
-        let min = i,
-          max = i;
-        for (let j = i + 1; j < Math.min(end, i + step); j++) {
-          if (this.at(j)!.values[key] < this.at(min)!.values[key]) min = j;
-          if (this.at(j)!.values[key] > this.at(max)!.values[key]) max = j;
+        let minIdx = -1,
+          maxIdx = -1,
+          minVal = Infinity,
+          maxVal = -Infinity;
+        for (let j = i; j < limit; j++) {
+          const val = this.at(j)!.values[key];
+          if (!Number.isFinite(val)) continue;
+          if (val < minVal) {
+            minVal = val;
+            minIdx = j;
+          }
+          if (val > maxVal) {
+            maxVal = val;
+            maxIdx = j;
+          }
         }
-        indices.add(min);
-        indices.add(max);
+        if (minIdx >= 0) indices.add(minIdx);
+        if (maxIdx >= 0) indices.add(maxIdx);
       }
     }
     return [...indices].sort((a, b) => a - b).map((i) => this.at(i)!);
@@ -114,4 +127,38 @@ export function samplesCsv(samples: Iterable<Sample>, channels: Channel[]) {
       [s.time, ...channels.map((c) => s.values[c.id])].map(csvCell).join(","),
     ),
   ].join("\r\n");
+}
+/** Parse a CSV exported or recorded by samplesCsv(), safely stripping UTF-8 BOM. */
+export function parseSamplesCsv(
+  text: string,
+  channels: Channel[],
+  capacity = 864000,
+): SampleBuffer {
+  const cleaned = text.replace(/^\uFEFF/, "").trim();
+  if (!cleaned) throw Error("CSV 文件为空");
+  const [header, ...rawLines] = cleaned.split(/\r?\n/);
+  const expectedHeader = samplesCsv([], channels).trim();
+  if (header.trim() !== expectedHeader)
+    throw Error("请选择本产品导出的 CSV");
+  const lines = rawLines.filter((line) => line.trim().length > 0);
+  if (!lines.length) throw Error("CSV 没有采样数据");
+  const buffer = new SampleBuffer(Math.max(capacity, lines.length));
+  let previous = -Infinity;
+  for (const line of lines) {
+    const fields = line.split(",");
+    const [time, ...values] = fields.map(Number);
+    if (
+      values.length !== channels.length ||
+      fields.some((x) => !x.trim()) ||
+      ![time, ...values].every(Number.isFinite) ||
+      time < previous
+    ) {
+      throw Error("CSV 采样列无效或时间顺序错误");
+    }
+    previous = time;
+    const map: Record<string, number> = {};
+    for (let i = 0; i < channels.length; i++) map[channels[i].id] = values[i];
+    buffer.push({ time, values: map });
+  }
+  return buffer;
 }

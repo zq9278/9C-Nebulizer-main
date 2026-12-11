@@ -11,11 +11,38 @@ static bool treatment_sm_running(treatment_state_t state)
 	       (state == TREATMENT_STATE_RUNNING_COLD);
 }
 
+static bool treatment_sm_interlocks_ok(const telemetry_status_t *status)
+{
+	return status->mist.online &&
+	       (status->fault == FAULT_NONE) &&
+	       !status->mist.low_water &&
+	       !status->mist.safety_locked &&
+	       status->sensors.cover_closed;
+}
+
+static bool treatment_sm_preheat_ready(const telemetry_status_t *status)
+{
+	return (status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
+		APP_HEAT_FULL_POWER_BELOW_DECI_C) ||
+	       (status->sensors.ntc_deci_c[BOARD_NTC_KETTLE] >=
+		APP_HEAT_PREHEAT_POT_READY_DECI_C);
+}
+
 static treatment_state_t treatment_sm_hot_start_state(const telemetry_status_t *status)
 {
-	return (status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1] <
-		APP_HEAT_FULL_POWER_BELOW_DECI_C) ?
-		TREATMENT_STATE_PREHEATING : TREATMENT_STATE_RUNNING_HOT;
+	return treatment_sm_preheat_ready(status) ?
+		TREATMENT_STATE_RUNNING_HOT : TREATMENT_STATE_PREHEATING;
+}
+
+static treatment_state_t treatment_sm_stopped_state(const telemetry_status_t *status,
+						    treatment_state_t default_state)
+{
+	if ((status->config.mode == TREATMENT_MODE_HOT) &&
+	    status->config.keep_warm_enabled) {
+		return TREATMENT_STATE_KEEP_WARM;
+	}
+
+	return default_state;
 }
 
 /*
@@ -37,9 +64,7 @@ treatment_state_t treatment_sm_handle_event(treatment_state_t current,
 	case APP_EVT_START:
 		if ((current == TREATMENT_STATE_READY) || (current == TREATMENT_STATE_CONFIGURING) ||
 		    (current == TREATMENT_STATE_DONE) || (current == TREATMENT_STATE_KEEP_WARM)) {
-			if (!status->mist.online || (status->fault != FAULT_NONE) ||
-			    status->mist.low_water || status->mist.safety_locked ||
-			    !status->sensors.cover_closed) {
+			if (!treatment_sm_interlocks_ok(status)) {
 				*accepted = false;
 				return current;
 			}
@@ -50,8 +75,19 @@ treatment_state_t treatment_sm_handle_event(treatment_state_t current,
 		break;
 
 	case APP_EVT_STOP:
-		if ((current != TREATMENT_STATE_BOOT) && (current != TREATMENT_STATE_SELF_TEST)) {
-			return TREATMENT_STATE_READY;
+		if ((current != TREATMENT_STATE_BOOT) &&
+		    (current != TREATMENT_STATE_SELF_TEST) &&
+		    (current != TREATMENT_STATE_FAULT) &&
+		    (status->fault == FAULT_NONE)) {
+			return treatment_sm_stopped_state(status, TREATMENT_STATE_READY);
+		}
+		break;
+
+	case APP_EVT_TREATMENT_DONE:
+		if (((current == TREATMENT_STATE_RUNNING_HOT) ||
+		     (current == TREATMENT_STATE_RUNNING_COLD)) &&
+		    (status->fault == FAULT_NONE)) {
+			return treatment_sm_stopped_state(status, TREATMENT_STATE_DONE);
 		}
 		break;
 
@@ -64,11 +100,7 @@ treatment_state_t treatment_sm_handle_event(treatment_state_t current,
 
 	case APP_EVT_RESUME:
 		if ((current == TREATMENT_STATE_PAUSED) &&
-		    status->mist.online &&
-		    (status->fault == FAULT_NONE) &&
-		    !status->mist.low_water &&
-		    !status->mist.safety_locked &&
-		    status->sensors.cover_closed) {
+		    treatment_sm_interlocks_ok(status)) {
 			return (status->config.mode == TREATMENT_MODE_HOT) ?
 				treatment_sm_hot_start_state(status) : TREATMENT_STATE_RUNNING_COLD;
 		}
@@ -76,8 +108,8 @@ treatment_state_t treatment_sm_handle_event(treatment_state_t current,
 
 	case APP_EVT_PREHEAT_READY:
 		if ((current == TREATMENT_STATE_PREHEATING) &&
-		    (status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
-		     APP_HEAT_FULL_POWER_BELOW_DECI_C)) {
+		    treatment_sm_interlocks_ok(status) &&
+		    treatment_sm_preheat_ready(status)) {
 			return TREATMENT_STATE_RUNNING_HOT;
 		}
 		break;
@@ -87,7 +119,8 @@ treatment_state_t treatment_sm_handle_event(treatment_state_t current,
 
 	case APP_EVT_FAULT_CLEAR:
 		if ((current == TREATMENT_STATE_FAULT) || (status->fault != FAULT_NONE)) {
-			return TREATMENT_STATE_READY;
+			return status->config.keep_warm_enabled ?
+				TREATMENT_STATE_KEEP_WARM : TREATMENT_STATE_READY;
 		}
 		break;
 

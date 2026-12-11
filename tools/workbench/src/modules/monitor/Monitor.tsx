@@ -5,20 +5,40 @@ import {
   Square,
   ShieldCheck,
   Unlock,
-  LockKeyhole,
   Thermometer,
   Wind,
-  Droplets,
   Activity,
 } from "lucide-react";
-import { useWorkbench, batch, canControl } from "../../core/store";
-import { cmd, states, phases, faults } from "../../projects/nebulizer";
+import {
+  useWorkbenchSelector,
+  shallowEqual,
+  batch,
+  canControl,
+} from "../../core/store";
+import {
+  cmd,
+  states,
+  phases,
+  levelLabels,
+  faultLabel,
+  mistFaultLabel,
+} from "../../projects/nebulizer";
 import { Panel, Badge, errorMessage } from "../../components/ui";
 import { useParameters } from "../parameters/model";
 import { Trends } from "../trends/Trends";
 export function ControlBar() {
-  const s = useWorkbench(),
-    m = useParameters(),
+  const s = useWorkbenchSelector(
+    (state) => ({
+      connected: state.connected,
+      fresh: state.fresh,
+      commandBusy: state.commandBusy,
+      control: !!state.snapshot?.control,
+      owner: state.snapshot?.owner ?? 0,
+      warm: state.warm,
+    }),
+    shallowEqual,
+  );
+  const m = useParameters(),
     [error, setError] = useState("");
   const control = canControl(s);
   async function act(fn: () => Promise<unknown>) {
@@ -32,58 +52,50 @@ export function ControlBar() {
   return (
     <Panel
       title="设备控制"
-      description="接管前保持观察，命令串行执行并等待设备应答"
+      description="连接后默认仅观测（不影响设备串口屏操作）；点击下方控制按钮时自动接管"
       actions={
-        <Badge tone={control ? "green" : "neutral"}>
-          {control ? "控制权已获取" : "观察模式"}
+        <Badge tone={s.connected ? (s.control ? "green" : "neutral") : "neutral"}>
+          {!s.connected
+            ? "未连接"
+            : s.control
+              ? "上位机控制中"
+              : "实时观测 · 设备屏可控"}
         </Badge>
       }
     >
       <div className="control-row">
-        <button
-          className="primary"
-          disabled={
-            !s.connected ||
-            s.commandBusy ||
-            !!s.snapshot?.control ||
-            !!s.snapshot?.owner
-          }
-          onClick={() => act(() => batch([cmd(0xe0)]))}
-        >
-          <Unlock size={15} />
-          接管控制
-        </button>
-        <button
-          disabled={!control}
-          onClick={() => act(() => batch([cmd(0xe1)]))}
-        >
-          <LockKeyhole size={15} />
-          释放控制
-        </button>
-        <i className="divider" />
-        <button disabled={!control} onClick={() => act(m.start)}>
-          <Play size={15} />
+        {s.connected && s.control && (
+          <button
+            disabled={s.commandBusy}
+            onClick={() => act(() => batch([cmd(0xe1)]))}
+          >
+            <Unlock size={16} />
+            交还设备屏
+          </button>
+        )}
+        <button className="primary" disabled={!control} onClick={() => act(m.start)}>
+          <Play size={16} />
           开始治疗
         </button>
         <button
           disabled={!control}
           onClick={() => act(() => batch([cmd(0x21)]))}
         >
-          <Pause size={15} />
+          <Pause size={16} />
           暂停
         </button>
         <button
           disabled={!control}
           onClick={() => act(() => batch([cmd(0x22)]))}
         >
-          <Play size={15} />
+          <Play size={16} />
           恢复
         </button>
         <button
           disabled={!control}
           onClick={() => act(() => batch([cmd(0x23)]))}
         >
-          <Square size={14} />
+          <Square size={15} />
           停止治疗
         </button>
         <button
@@ -96,47 +108,67 @@ export function ControlBar() {
           disabled={!control}
           onClick={() => act(() => batch([cmd(0x26)]))}
         >
-          <ShieldCheck size={15} />
+          <ShieldCheck size={16} />
           清除故障
         </button>
       </div>
-      <div className="panel-note">
-        {error ? (
-          <span className="error-text">{error}</span>
-        ) : s.warm !== null ? (
-          `本次 PC 会话保温剩余 ${Math.floor(s.warm / 60)} 分 ${s.warm % 60} 秒`
-        ) : (
-          "热雾开启保温时，“停止治疗”会返回保温；结束加热请使用“关闭保温”。PC 保温计时两小时，断开后不继续。"
-        )}
-      </div>
+      {(error || s.warm !== null) && (
+        <div className="panel-note">
+          {error ? (
+            <span className="error-text">{error}</span>
+          ) : (
+            `本次 PC 会话保温剩余 ${Math.floor(s.warm! / 60)} 分 ${s.warm! % 60} 秒`
+          )}
+        </div>
+      )}
     </Panel>
   );
 }
 export function Monitor() {
-  const s = useWorkbench(),
-    r = s.snapshot?.runtime;
+  const { connected, fresh, runtime: r } = useWorkbenchSelector(
+    (state) => ({
+      connected: state.connected,
+      fresh: state.fresh,
+      runtime: state.snapshot?.runtime ?? null,
+    }),
+    shallowEqual,
+  );
   const statCards = [
     {
       title: "出口温度",
       value: r ? (r.temperatures[0] / 10).toFixed(1) : "—",
       unit: "°C",
-      pin: "PB11",
+      pin:
+        r && r.heat_target
+          ? `PB11 · 目标 ${(r.heat_target / 10).toFixed(1)}°C`
+          : "PB11",
       icon: Thermometer,
       color: "blue",
     },
     {
-      title: "锅体温度",
+      title: "锅壁温度（加热源）",
       value: r ? (r.temperatures[3] / 10).toFixed(1) : "—",
       unit: "°C",
-      pin: "PA5",
+      pin:
+        r && r.pot_target
+          ? `PA5 · 目标 ${(r.pot_target / 10).toFixed(1)}°C`
+          : "PA5 · 加热源",
       icon: Thermometer,
       color: "orange",
+    },
+    {
+      title: "锅底温度",
+      value: r ? (r.temperatures[1] / 10).toFixed(1) : "—",
+      unit: "°C",
+      pin: "PB10",
+      icon: Thermometer,
+      color: "blue",
     },
     {
       title: "加热输出",
       value: r ? (r.heat_output / 10).toFixed(1) : "—",
       unit: "%",
-      pin: "出口 PID",
+      pin: r ? phases[r.phase] || "串级控温" : "串级控温",
       icon: Activity,
       color: "purple",
     },
@@ -144,7 +176,9 @@ export function Monitor() {
       title: "风机输出",
       value: r ? String(r.fan_output) : "—",
       unit: "%",
-      pin: r ? `基础 ${r.fan_base}% + ${r.fan_boost / 10}%` : "风机 PID",
+      pin: r
+        ? `基础 ${r.fan_base}% + ${(r.fan_boost / 10).toFixed(1)}%`
+        : "风机辅助 PID",
       icon: Wind,
       color: "green",
     },
@@ -165,7 +199,13 @@ export function Monitor() {
             <div className="stat-pin">
               {c.pin}
               <span>
-                {s.connected ? "实时采样" : r ? "最后一次采样" : "等待连接"}
+                {connected && fresh
+                  ? "实时采样"
+                  : r
+                    ? connected
+                      ? "数据过期"
+                      : "历史采样"
+                    : "等待采样"}
               </span>
             </div>
           </div>
@@ -179,7 +219,7 @@ export function Monitor() {
           actions={<Activity size={16} color="#8698ab" />}
         >
           <div className="state-hero">
-            <span className={"state-dot " + (s.connected ? "on" : "")} />
+            <span className={"state-dot " + (connected ? "on" : "")} />
             <div>
               <strong>
                 {r ? states[r.state] || `未知状态 ${r.state}` : "等待连接"}
@@ -205,12 +245,10 @@ export function Monitor() {
           <dl className="status-list">
             <dt>设备故障</dt>
             <dd className={r?.fault ? "error-text" : ""}>
-              {r ? faults[r.fault] || `故障 ${r.fault}` : "—"}
+              {r ? faultLabel(r.fault) : "—"}
             </dd>
-            <dt>控制端心跳</dt>
-            <dd>{r ? (r.heartbeat ? "正常" : "超时") : "—"}</dd>
             <dt>雾化板</dt>
-            <dd>
+            <dd className={r && !r.mist_online ? "error-text" : ""}>
               {r
                 ? (r.mist_online ? "在线" : "离线") +
                   " / " +
@@ -218,45 +256,74 @@ export function Monitor() {
                 : "—"}
             </dd>
             <dt>雾化档位 / 故障</dt>
-            <dd>{r ? `${r.mist_actual} / ${r.mist_fault}` : "—"}</dd>
+            <dd className={r?.mist_fault ? "error-text" : ""}>
+              {r
+                ? `${levelLabels[r.mist_actual] ?? r.mist_actual} / ${mistFaultLabel(r.mist_fault)}`
+                : "—"}
+            </dd>
             <dt>磁铁盖</dt>
-            <dd>{r ? (r.cover ? "关闭" : "打开") : "—"}</dd>
+            <dd className={r && !r.cover ? "error-text" : ""}>
+              {r ? (r.cover ? "关闭" : "打开") : "—"}
+            </dd>
             <dt>雾化板缺水</dt>
-            <dd>{r ? (r.mist_fault === 9 ? "缺水" : "未报告缺水") : "—"}</dd>
-            <dt>GX1832</dt>
-            <dd>{r ? (r.gx1832 ? "有效" : "无效") : "—"}</dd>
-            <dt>锅体液位</dt>
-            <dd>{r ? (r.liquid ? "有水" : "无水") : "—"}</dd>
+            <dd className={r?.mist_fault === 9 ? "error-text" : ""}>
+              {r ? (r.mist_fault === 9 ? "缺水" : "正常") : "—"}
+            </dd>
           </dl>
-          <p className="panel-note">锅体液位联锁未启用 · 风机 RPM 未实现采集</p>
         </Panel>
       </div>
       <ControlBar />
-      <Panel
-        title="传感器与 PID 诊断"
-        description="PB10 为旧反馈通道，PB12 为保护通道"
-      >
+      <details className="collapsible-card">
+        <summary>
+          <span>高级诊断（传感器与串级 PID 内部状态）</span>
+          <small>点击展开查看 PB12 / ADC / PA5 锅壁目标 / 外环积分 / 心跳</small>
+        </summary>
         <div className="diagnostic-grid">
           {[
-            ["PB10 温度", r ? `${r.temperatures[1] / 10} °C` : "—"],
-            ["PB12 温度", r ? `${r.temperatures[2] / 10} °C` : "—"],
-            ["ADC 原始值", r ? r.adc.join(" / ") : "—"],
-            ["出口误差", r ? `${r.heat_error / 10} °C` : "—"],
-            ["出口积分", r ? `${r.heat_integral / 10000} %` : "—"],
+            [
+              "PB10 锅底温度",
+              r ? `${(r.temperatures[1] / 10).toFixed(1)} °C` : "—",
+              false,
+            ],
+            [
+              "PB12 保护温度",
+              r ? `${(r.temperatures[2] / 10).toFixed(1)} °C` : "—",
+              !!(r && r.temperatures[2] >= 580),
+            ],
+            ["ADC 原始值 (PB11/PB10/PB12/PA5)", r ? r.adc.join(" / ") : "—", false],
+            [
+              "PA5 锅壁目标（加热源）",
+              r && r.pot_target ? `${(r.pot_target / 10).toFixed(1)} °C` : "—",
+              false,
+            ],
+            [
+              "外环误差 / 积分",
+              r
+                ? `${(r.heat_error / 10).toFixed(1)} / ${(r.heat_integral / 10000).toFixed(2)} °C`
+                : "—",
+              false,
+            ],
             [
               "风机积分",
               r
-                ? `${r.fan_integral / 10} %${r.fan_saturated ? " · 饱和" : ""}`
+                ? `${(r.fan_integral / 10).toFixed(1)} %${r.fan_saturated ? " · 饱和" : ""}`
                 : "—",
+              false,
             ],
-          ].map(([a, b]) => (
-            <div key={a}>
+            [
+              "控制端心跳",
+              r ? (r.heartbeat ? "正常" : "超时") : "—",
+              !!(r && !r.heartbeat),
+            ],
+            ["GX1832 / 液位", r ? `${r.gx1832 ? "有效" : "无效"} / ${r.liquid ? "有水" : "无水"}` : "—", false],
+          ].map(([a, b, warn]) => (
+            <div key={String(a)}>
               <span>{a}</span>
-              <strong>{b}</strong>
+              <strong className={warn ? "error-text" : ""}>{b}</strong>
             </div>
           ))}
         </div>
-      </Panel>
+      </details>
     </div>
   );
 }

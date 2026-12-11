@@ -10,10 +10,16 @@ import {
   Box,
   ChevronRight,
   Radio,
-  PanelLeftClose,
+  Sparkles,
 } from "lucide-react";
-import { project } from "./projects/nebulizer";
-import { init, useWorkbench } from "./core/store";
+import {
+  project,
+  states,
+  phases,
+  faultLabel,
+  mistFaultLabel,
+} from "./projects/nebulizer";
+import { init, useWorkbenchSelector, shallowEqual } from "./core/store";
 import {
   ConnectionPanel,
   useConnectionOptions,
@@ -25,9 +31,13 @@ import { Maintenance } from "./modules/maintenance/Maintenance";
 import { Trends } from "./modules/trends/Trends";
 import { Installation } from "./modules/installation/Installation";
 import { Logs } from "./modules/logs/Logs";
+import { Stability } from "./modules/Stability";
+import { AutoTune } from "./modules/autotune/AutoTune";
 import { Panel, Badge } from "./components/ui";
 const modules = [
-  { id: "monitor", label: "运行监控", en: "Monitor", icon: Activity },
+  { id: "overview", label: "设备概览", en: "Overview", icon: Box },
+  { id: "monitor", label: "设备调试工作台", en: "Diagnostics", icon: Activity },
+  { id: "autotune", label: "热控自动整定", en: "Auto-Tune", icon: Sparkles },
   {
     id: "parameters",
     label: "参数调试",
@@ -42,13 +52,111 @@ const modules = [
     icon: ChartNoAxesCombined,
   },
   { id: "update", label: "串口升级", en: "App update", icon: Upload },
-  { id: "factory", label: "工厂烧录", en: "Factory flash", icon: Layers },
+  { id: "factory", label: "主控 PCBA 烧录", en: "Factory flash", icon: Layers },
+  { id: "mist", label: "雾化 PCBA 烧录", en: "Mist board flash", icon: Layers },
+  {
+    id: "stability",
+    label: "稳定性测试",
+    en: "Stability",
+    icon: ChartNoAxesCombined,
+  },
   { id: "logs", label: "事件与日志", en: "Event logs", icon: ScrollText },
   { id: "about", label: "项目与模块", en: "Workspace", icon: Box },
 ];
+
+function HeadingMeta() {
+  const meta = useWorkbenchSelector(
+    (s) => ({
+      uptime_ms: s.snapshot?.uptime_ms ?? null,
+      connected: s.connected,
+      fresh: s.fresh,
+    }),
+    shallowEqual,
+  );
+  return (
+    <div className="heading-meta">
+      <Radio size={15} />
+      {meta.uptime_ms !== null
+        ? `设备运行 ${(meta.uptime_ms / 1000).toFixed(1)} s`
+        : "等待设备数据"}
+      {meta.uptime_ms !== null && !meta.connected && <Badge>历史采样</Badge>}
+      {meta.uptime_ms !== null && meta.connected && !meta.fresh && (
+        <Badge>数据过期</Badge>
+      )}
+    </div>
+  );
+}
+
+function OverviewPanel() {
+  const view = useWorkbenchSelector(
+    (s) => ({
+      connected: s.connected,
+      mode: s.mode,
+      control: !!s.snapshot?.control,
+      runtime: s.snapshot?.runtime ?? null,
+    }),
+    shallowEqual,
+  );
+  const r = view.runtime;
+  return (
+    <Panel title={project.name} description="主控身份与现场连接状态">
+      <dl className="identity-grid">
+        <dt>主控型号</dt>
+        <dd>
+          <code>{project.chip}</code>
+        </dd>
+        <dt>连接状态</dt>
+        <dd>
+          {view.connected
+            ? `${view.mode === "serial" ? "USART1 串口" : "SWD 调试"} · ${view.control ? "控制中" : "观察模式"}`
+            : "未连接"}
+        </dd>
+        <dt>当前运行状态</dt>
+        <dd>
+          {r
+            ? `${states[r.state] || `状态 ${r.state}`} · ${phases[r.phase] || "待机"}`
+            : "—"}
+        </dd>
+        <dt>设备故障 / 雾化板</dt>
+        <dd>
+          {r
+            ? `${faultLabel(r.fault)} · 雾化板${r.mist_online ? "在线" : "离线"}（${mistFaultLabel(r.mist_fault)}）`
+            : "—"}
+        </dd>
+        <dt>关键温度</dt>
+        <dd>
+          {r
+            ? `出口 PB11 ${(r.temperatures[0] / 10).toFixed(1)}°C · 保护 PB12 ${(r.temperatures[2] / 10).toFixed(1)}°C · 锅壁(加热源) PA5 ${(r.temperatures[3] / 10).toFixed(1)}°C · 锅底 PB10 ${(r.temperatures[1] / 10).toFixed(1)}°C`
+            : "—"}
+        </dd>
+        <dt>实测固件版本</dt>
+        <dd>—</dd>
+        <dt>实测硬件版本</dt>
+        <dd>—</dd>
+        <dt>支持能力</dt>
+        <dd>DAPLink / J-Link SWD、USART1、工厂烧录、雾化板烧录、App 串口升级</dd>
+      </dl>
+      <p className="panel-note">
+        当前调试协议未提供独立的固件和硬件版本字段；主控板采用裸机确定性主循环并内置独立看门狗与双口过温保护。
+      </p>
+    </Panel>
+  );
+}
+
 export default function App() {
-  const s = useWorkbench(),
-    [page, setPage] = useState("monitor"),
+  const s = useWorkbenchSelector(
+    (state) => ({
+      ready: state.ready,
+      connected: state.connected,
+      control: !!state.snapshot?.control,
+      mode: state.mode,
+      error: state.error,
+      eventCount: state.events.length,
+    }),
+    shallowEqual,
+  );
+  const [page, setPage] = useState("overview"),
+    [tool, setTool] = useState("monitor"),
     [options, setOptions] = useConnectionOptions();
   useEffect(init, []);
   const current = modules.find((m) => m.id === page)!;
@@ -61,7 +169,7 @@ export default function App() {
               n<span>·</span>
             </span>
             <div>
-              <strong>WORKBENCH</strong>
+              <strong>{project.studio}</strong>
               <small>设备调试工作台</small>
             </div>
           </div>
@@ -79,21 +187,24 @@ export default function App() {
             工作空间 <span>WORKSPACE</span>
           </div>
           <nav>
-            {modules.map((m) => (
-              <button
-                key={m.id}
-                data-testid={"nav-" + m.id}
-                className={page === m.id ? "active" : ""}
-                onClick={() => setPage(m.id)}
-              >
-                <m.icon size={18} />
-                <span>{m.label}</span>
-                {m.id === "logs" && s.events.length > 0 && (
-                  <small>{s.events.length}</small>
-                )}
-                {page === m.id && <i />}
-              </button>
-            ))}
+            {modules
+              .filter((m) => !["parameters", "maintenance", "trends"].includes(m.id))
+              .map((m) => (
+                <button
+                  key={m.id}
+                  title={m.label}
+                  data-testid={"nav-" + m.id}
+                  className={page === m.id ? "active" : ""}
+                  onClick={() => setPage(m.id)}
+                >
+                  <m.icon size={18} />
+                  <span>{m.label}</span>
+                  {m.id === "logs" && s.eventCount > 0 && (
+                    <small>{s.eventCount}</small>
+                  )}
+                  {page === m.id && <i />}
+                </button>
+              ))}
           </nav>
           <div className="sidebar-footer">
             <span className="status-orb" />
@@ -119,9 +230,9 @@ export default function App() {
                 className={"connection-dot " + (s.connected ? "connected" : "")}
               />
               {s.connected
-                ? s.snapshot?.control
-                  ? "设备控制中"
-                  : "已连接 · 观察模式"
+                ? s.control
+                  ? "上位机控制中"
+                  : "实时观测 · 设备屏可控"
                 : "设备未连接"}
               <i />
               <span className="project-chip">{project.chip}</span>
@@ -130,29 +241,49 @@ export default function App() {
           <main>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">{current.en.toUpperCase()}</div>
                 <h1>{current.label}</h1>
-                <p>
-                  {page === "monitor"
-                    ? "查看设备实时状态、传感器数据与控制反馈"
-                    : "独立功能模块 · " + project.subtitle}
-                </p>
               </div>
-              <div className="heading-meta">
-                <Radio size={15} />
-                {s.snapshot
-                  ? `设备运行 ${(s.snapshot.uptime_ms / 1000).toFixed(1)} s`
-                  : "等待设备数据"}
-                {s.snapshot && !s.connected && <Badge>历史采样</Badge>}
-              </div>
+              <HeadingMeta />
             </div>
             {s.error && <div className="error-banner">{s.error}</div>}
-            <ConnectionPanel options={options} onChange={setOptions} />
+            {page !== "logs" && page !== "about" && (
+              <ConnectionPanel
+                key={page === "mist" ? "mist-probe" : "device-connection"}
+                options={options}
+                onChange={setOptions}
+                probeOnly={page === "mist"}
+              />
+            )}
             <div className="page-content">
-              {page === "monitor" && <Monitor />}
-              {page === "parameters" && <Parameters />}
-              {page === "maintenance" && <Maintenance />}
-              {page === "trends" && <Trends />}
+              {page === "overview" && <OverviewPanel />}
+              {page === "monitor" && (
+                <>
+                  <div className="workbench-tabs" aria-label="调试工具">
+                    {modules
+                      .filter((m) =>
+                        ["monitor", "trends", "parameters", "maintenance"].includes(
+                          m.id,
+                        ),
+                      )
+                      .map((m) => (
+                        <button
+                          key={m.id}
+                          data-testid={"tool-" + m.id}
+                          aria-pressed={tool === m.id}
+                          className={tool === m.id ? "primary" : ""}
+                          onClick={() => setTool(m.id)}
+                        >
+                          <m.icon size={16} />
+                          {m.id === "monitor" ? "实时监控" : m.label}
+                        </button>
+                      ))}
+                  </div>
+                  {tool === "monitor" && <Monitor />}
+                  {tool === "trends" && <Trends />}
+                  {tool === "parameters" && <Parameters />}
+                  {tool === "maintenance" && <Maintenance />}
+                </>
+              )}
               {page === "factory" && (
                 <Installation
                   key="factory"
@@ -160,7 +291,15 @@ export default function App() {
                   options={options}
                   onElf={(elf) => setOptions({ ...options, elf })}
                 />
-              )}{" "}
+              )}
+              {page === "mist" && (
+                <Installation
+                  key="mist"
+                  kind="mist"
+                  options={options}
+                  onElf={() => {}}
+                />
+              )}
               {page === "update" && (
                 <Installation
                   key="update"
@@ -170,6 +309,12 @@ export default function App() {
                 />
               )}
               {page === "logs" && <Logs />}
+              <div hidden={page !== "autotune"}>
+                <AutoTune visible={page === "autotune"} />
+              </div>
+              <div hidden={page !== "stability"}>
+                <Stability visible={page === "stability"} />
+              </div>
               {page === "about" && (
                 <Panel
                   title="项目与可复用模块"
@@ -179,7 +324,7 @@ export default function App() {
                     {[
                       [
                         "@workbench/core",
-                        "采样环形缓冲、通道定义、CSV 与桌面 API 契约",
+                        "采样环形缓冲、通道定义、CSV 导入导出与桌面 API 契约",
                       ],
                       [
                         "@workbench/charts",

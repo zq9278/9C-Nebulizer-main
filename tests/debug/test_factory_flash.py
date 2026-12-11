@@ -1,14 +1,12 @@
 """Factory programming validation and probe mocks; never opens real hardware."""
-import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock,patch
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'tools'),str(ROOT/'tools/nebulizer_debug')]
-os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from factory import FactoryImage,program_factory,verify_image,check_device,FactoryDialog
+sys.path.insert(0,str(ROOT/'tools'))
+from device_io.factory import FactoryImage,program_factory,verify_image,check_device
 
 class FactoryTests(unittest.TestCase):
     @classmethod
@@ -70,13 +68,5 @@ class FactoryTests(unittest.TestCase):
             loader.return_value.add_data.assert_called_once_with(0x08000000,self.image.data)
             self.assertEqual(loader.call_args.kwargs['chip_erase'],'sector')
             target.reset.assert_called_once();close.assert_called_once()
-    def test_gui_requires_confirmation(self):
-        from PyQt6.QtWidgets import QApplication
-        app=QApplication.instance() or QApplication([])
-        dialog=FactoryDialog(None,dict(backend='daplink',serial='SIM',speed=1000))
-        with patch('factory.QMessageBox.warning') as warning,patch('factory.FactoryWorker') as worker:
-            dialog.begin();warning.assert_called_once();worker.assert_not_called()
-        self.assertFalse(dialog.reset.isChecked())
-        dialog.close();app.processEvents()
 
 if __name__=='__main__':unittest.main(verbosity=2)

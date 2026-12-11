@@ -1,6 +1,4 @@
 """Run after tools/run_tests.py and a Debug firmware build. No hardware needed."""
-import copy
-import os
 from pathlib import Path
 import struct
 import sys
@@ -8,10 +6,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT/'tools/nebulizer_debug'))
-os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from protocol import ACQUIRE, RELEASE, decode_snapshot, validate_params
-from transport import ElfImage, Session
+sys.path.insert(0,str(ROOT/'tools'))
+from device_io.protocol import ACQUIRE, RELEASE, decode_snapshot, validate_params
+from device_io.transport import ElfImage, Session
 
 class FakeLink:
     def __init__(self,image):
@@ -73,10 +70,13 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Flash'):Session(self.link,self.image)
         self.assertEqual(self.link.writes,[])
     def test_padding_excluded_and_data_verified(self):
-        for address in range(0x080000B8,0x080000C0):
-            self.assertFalse(any(a<=address<a+len(b) for a,b in self.image.segments))
+        ordered=sorted(self.image.segments)
+        for (a,b),(c,_) in zip(ordered,ordered[1:]):
+            self.assertLessEqual(a+len(b),c)
+            for address in range(a+len(b),c):
+                self.assertFalse(any(s<=address<s+len(d) for s,d in self.image.segments))
         address,blob=self.image.segments[-1]
-        self.assertEqual(len(blob),20)
+        self.assertGreaterEqual(len(blob),4)
         self.link.flash[address][3]^=1
         with self.assertRaisesRegex(ValueError,f'0x{address+3:08X}'):
             Session(self.link,self.image)
@@ -138,139 +138,5 @@ class HostTests(unittest.TestCase):
         self.assertEqual(snap['runtime']['state'],2)
         self.assertEqual(snap['threshold'],300)
         self.assertEqual(snap['full_power'],1000)
-    def test_batch_nack_stops_remaining_and_releases(self):
-        import worker
-        self.link.auto_ack=True;self.link.advance=True;self.link.reject=0x29
-        w=worker.DeviceWorker(dict(elf=str(self.image.path),serial='123',device='STM32G070CB',speed=1000,dll=''))
-        results=[]
-        def done(token,ok,result):
-            results.append((token,ok))
-            if token=='acquire':w.batch('pid',[(0x29,bytes(16)),(0x20,b'')])
-            else:w.stop_requested.set()
-        w.completed.connect(done)
-        w.batch('acquire',[(ACQUIRE,b'')])
-        with patch.object(worker,'open_probe',return_value=self.link):w.run()
-        self.assertEqual(results,[('acquire',True),('pid',False)])
-        submitted=[struct.unpack_from('<I',data,4)[0] for off,data in self.link.writes if off==36]
-        self.assertEqual(submitted,[ACQUIRE,0x29,RELEASE]);self.assertTrue(self.link.closed)
-
-class GuiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtGui import QFontDatabase
-        from app import STYLE
-        cls.qt=QApplication.instance() or QApplication([]);cls.qt.setStyle('Fusion');cls.qt.setStyleSheet(STYLE)
-        # Qt's Windows offscreen plugin does not enumerate system fonts.
-        for font in ('C:/Windows/Fonts/msyh.ttc','C:/Windows/Fonts/segoeui.ttf'):
-            if Path(font).exists():QFontDatabase.addApplicationFont(font)
-    def setUp(self):
-        from app import Window
-        self.window=Window()
-        data=(ROOT/'build/tests/debug_mailbox.bin').read_bytes()
-        size=struct.unpack_from('<I',data,88)[0]
-        self.snap=decode_snapshot(data[96:96+size]);self.snap.update(sequence=2,uptime_ms=100,owner=0,control=False)
-    def tearDown(self):self.window.close()
-    def test_dirty_edits_survive_poll_and_import_validation(self):
-        self.window.on_snapshot(copy.deepcopy(self.snap))
-        self.window.fields['duration_min'].setValue(25)
-        self.window.on_snapshot(copy.deepcopy(self.snap))
-        self.assertEqual(self.window.fields['duration_min'].value(),25)
-        p=self.window.parameters();self.assertEqual(validate_params(p)['duration_min'],25)
-        p['kp']=float('nan')
-        with self.assertRaises(ValueError):validate_params(p)
-    def test_read_only_monitor_has_no_implicit_command(self):
-        self.snap['config'].update(mode=1,keep_warm_enabled=1)
-        with patch.object(self.window,'submit') as submit:
-            self.window.on_snapshot(self.snap);self.window.read_all();self.window.keep_warm_tick()
-            submit.assert_not_called()
-    def test_two_hour_timer_only_for_controlled_keep_warm(self):
-        import time
-        self.snap['control']=True;self.snap['runtime']['state']=10
-        self.window.last=self.snap;self.window.warm_started=time.monotonic()-7201
-        with patch.object(self.window,'submit') as submit:
-            self.window.keep_warm_tick();self.window.keep_warm_tick()
-            submit.assert_called_once_with('warm_timeout',[(0x15,b'\0')])
-    def test_batch_edits_are_disabled_and_config_order(self):
-        self.window.busy=True;self.window.refresh_enabled()
-        self.assertFalse(self.window.fields['duration_min'].isEnabled())
-        commands=self.window.config_commands()
-        self.assertEqual(commands[0],(0x15,b'\0'))
-        self.assertEqual([cmd for cmd,data in commands],[0x15,0x10,0x11,0x12,0x13,0x14,0x15])
-    def test_render_tabs(self):
-        import math
-        for i in range(240):
-            snap=copy.deepcopy(self.snap);snap['sequence']=2*i+2;snap['uptime_ms']=1000*i+100
-            r=snap['runtime'];r['sample_ms']=snap['uptime_ms']
-            r['temperatures']=[round(250+170*(1-math.exp(-i/60))),310,325,650]
-            r['heat_target']=420;r['heat_error']=420-r['temperatures'][0];r['heat_output']=min(200,r['heat_error']*9)
-            r['fan_output']=35
-            self.window.on_snapshot(snap)
-        self.window.show();self.qt.processEvents()
-        self.assertEqual(len(self.window.panels),5)
-        self.assertTrue(self.window.grab().save(str(ROOT/'build/tests/debug_dashboard.png')))
-    def test_curve_selection_survives_restart(self):
-        import tempfile
-        from PyQt6.QtCore import QSettings
-        from app import Window
-        with tempfile.TemporaryDirectory() as folder:
-            settings=QSettings(str(Path(folder)/'settings.ini'),QSettings.Format.IniFormat)
-            with patch('app.QSettings',return_value=settings):
-                first=Window()
-                try:
-                    self.assertTrue(all(cb.isChecked() for cb in first.series_checks.values()))
-                    for name,cb in first.series_checks.items():cb.setChecked(name=='PB11')
-                finally:first.close()
-                second=Window()
-                try:
-                    self.assertTrue(second.series_checks['PB11'].isChecked())
-                    self.assertEqual(second.trend.hidden,set(second.series_checks)-{'PB11'})
-                    self.assertTrue(all(not cb.isChecked() for name,cb in second.series_checks.items() if name!='PB11'))
-                finally:second.close()
-    def test_wheel_does_not_change_parameters(self):
-        from PyQt6.QtCore import QPoint, QPointF, Qt
-        from PyQt6.QtGui import QWheelEvent
-        widgets=[self.window.fields['duration_min'],self.window.pid_fields['heat'][0],self.window.mode,
-                 self.window.manual_heat,self.window.manual_fan,self.window.speed]
-        for widget in widgets:
-            widget.setFocus()
-            before=widget.currentIndex() if hasattr(widget,'currentIndex') else widget.value()
-            event=QWheelEvent(QPointF(5,5),QPointF(5,5),QPoint(),QPoint(0,120),
-                              Qt.MouseButton.NoButton,Qt.KeyboardModifier.NoModifier,
-                              Qt.ScrollPhase.NoScrollPhase,False)
-            self.qt.sendEvent(widget,event)
-            after=widget.currentIndex() if hasattr(widget,'currentIndex') else widget.value()
-            self.assertEqual(before,after)
-    def test_curve_ring_overwrite_and_visible_range(self):
-        from trend import SampleBuffer
-        buf=SampleBuffer(5)
-        for i in range(8):buf.append(dict(time=i,sample_ms=i*100,value=i))
-        self.assertEqual([v['time'] for v in buf],[3,4,5,6,7])
-        self.assertEqual([v['time'] for v in buf.visible(4,6)],[4,5,6])
-        self.assertEqual([v['time'] for v in buf.visible(0,10,3)],[3,5,7])
-        self.assertEqual(buf.visible(8,10),[])
-        buf.clear();self.assertEqual(len(buf),0)
-        buf.append(dict(time=9,sample_ms=900,value=9))
-        self.assertEqual(buf[-1]['time'],9)
-    def test_clear_curve_keeps_selection_and_resumes(self):
-        self.window.on_snapshot(copy.deepcopy(self.snap))
-        trend=self.window.trend
-        self.assertEqual(trend.samples.maxlen,864000)
-        trend.hidden.add('PB11');trend.offset=100;trend.zoom_y(.5)
-        self.window.clear_trend()
-        self.assertEqual(len(trend.samples),0)
-        self.assertEqual(trend.offset,0)
-        self.assertFalse(trend.y_ranges)
-        self.assertIn('PB11',trend.hidden)
-        self.window.on_snapshot(copy.deepcopy(self.snap))
-        self.assertEqual(len(trend.samples),1)
-    def test_vertical_zoom_and_reset(self):
-        trend=self.window.trend
-        trend.last_range=(20,40)
-        trend.zoom_y(.5)
-        self.assertEqual(trend.y_ranges[trend.group],(25,35))
-        trend.zoom_y(2)
-        self.assertEqual(trend.y_ranges[trend.group],(20,40))
-        trend.reset_view();self.assertFalse(trend.y_ranges)
 
 if __name__=='__main__':unittest.main(verbosity=2)

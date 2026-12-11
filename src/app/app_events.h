@@ -1,21 +1,18 @@
 #ifndef SRC_APP_APP_EVENTS_H_
 #define SRC_APP_APP_EVENTS_H_
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include <nebulizer/app_events.h>
-#include <platform/runtime.h>
 
 /*
- * app_event_msgq 是应用内部的主事件通道。
- *
- * 所有需要交给 AppTask 统一裁决的动作，最终都应变成一个 app_event_t：
- * - Host 命令
- * - 安全暂停/恢复
- * - 故障
- * - 治疗结束
- * - 雾化状态变化通知
+ * 裸机轻量静态事件队列：
+ * 将上位机命令、安全联锁事件、治疗结束与雾化板状态变化统一汇总给状态机处理。
  */
 void app_events_init(void);
 int app_event_submit(const app_event_t *evt);
-int app_event_wait(app_event_t *evt, TickType_t timeout);
+int app_event_poll(app_event_t *evt);
+size_t app_event_pending_count(void);
 
 #endif /* SRC_APP_APP_EVENTS_H_ */

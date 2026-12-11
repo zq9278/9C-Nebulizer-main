@@ -57,7 +57,10 @@ export interface ConnectionPanelProps {
   };
   api: Pick<WorkbenchAPI, "request" | "openFile">;
   onConnect: (options: ConnectionOptions) => Promise<unknown>;
+  onBundledElf?: () => Promise<string | null>;
   notes?: { swd: string; serial: string };
+  probeOnly?: boolean;
+  elfLabel?: string;
 }
 export function ConnectionPanel({
   options,
@@ -65,9 +68,13 @@ export function ConnectionPanel({
   state,
   api,
   onConnect,
+  onBundledElf,
   notes,
+  probeOnly = false,
+  elfLabel = "App ELF",
 }: ConnectionPanelProps) {
   const request = api.request;
+  const swd = probeOnly || options.mode === "swd";
   const [probes, setProbes] = useState<string[]>([]),
     [ports, setPorts] = useState<string[]>([]),
     [scanning, setScanning] = useState(false),
@@ -80,17 +87,20 @@ export function ConnectionPanel({
     setScanning(true);
     setError("");
     try {
-      if (options.mode === "serial") {
+      if (!swd) {
         const found = await request<string[]>("ports");
         setPorts(found);
-        if (found.length) set("port", found[0]);
+        if (found.length && (!options.port || !found.includes(options.port)))
+          set("port", found[0]);
+        if (!found.length) setError("未检测到串口，请检查 USB 连接和驱动");
       } else {
         const found = await request<string[]>("probes", {
           backend: options.backend,
           dll: options.dll,
         });
         setProbes(found);
-        if (found.length) set("serial", found[0]);
+        if (found.length && (!options.serial || !found.includes(options.serial)))
+          set("serial", found[0]);
         if (!found.length) setError("未检测到探针，请检查 USB 连接和驱动");
       }
     } catch (e) {
@@ -120,15 +130,15 @@ export function ConnectionPanel({
   }
   return (
     <Panel
-      title="设备连接"
-      description="独占通信通道 · 默认观察模式"
-      actions={
+      title={probeOnly ? "烧录探针" : "设备连接"}
+      description={probeOnly ? "选择 SWD 探针，烧录或校验时自动连接" : "独占通信通道 · 默认观察模式"}
+      actions={(!probeOnly || state.connected) &&
         <Badge tone={state.connected ? "green" : "neutral"}>
           {state.connected ? "已连接" : "未连接"}
         </Badge>
       }
     >
-      <div className="connection-tabs">
+      {!probeOnly && <div className="connection-tabs">
         <button
           className={options.mode === "swd" ? "active" : ""}
           disabled={disabled}
@@ -143,9 +153,9 @@ export function ConnectionPanel({
         >
           <Cable size={14} /> 串口
         </button>
-      </div>
+      </div>}
       <div className="connection-grid">
-        {options.mode === "swd" ? (
+        {swd ? (
           <>
             <Field label="探针类型">
               <select
@@ -214,9 +224,9 @@ export function ConnectionPanel({
         <div className="connection-buttons">
           <button disabled={disabled || !state.ready} onClick={scan}>
             <RefreshCw size={14} className={scanning ? "spin" : ""} />
-            刷新{options.mode === "swd" ? "探针" : "串口"}
+            刷新{swd ? "探针" : "串口"}
           </button>
-          <button
+          {(!probeOnly || state.connected) && <button
             className={state.connected ? "" : "primary"}
             disabled={
               state.connecting ||
@@ -232,13 +242,13 @@ export function ConnectionPanel({
               : state.connected
                 ? "断开连接"
                 : "连接设备"}
-          </button>
+          </button>}
         </div>
       </div>
-      {options.mode === "swd" && (
+      {swd && (
         <>
-          <div className="path-field">
-            <label>App ELF</label>
+          {!probeOnly && <div className="path-field">
+            <label>{elfLabel}</label>
             <input
               value={options.elf}
               disabled={disabled}
@@ -249,7 +259,23 @@ export function ConnectionPanel({
               <FolderOpen size={14} />
               选择 ELF
             </button>
-          </div>
+            {onBundledElf && (
+              <button
+                disabled={disabled || !state.ready}
+                onClick={async () => {
+                  setError("");
+                  try {
+                    const p = await onBundledElf();
+                    if (p) set("elf", p);
+                  } catch (e) {
+                    setError(errorMessage(e));
+                  }
+                }}
+              >
+                随包 ELF
+              </button>
+            )}
+          </div>}
           {options.backend === "jlink" && (
             <div className="path-field">
               <label>J-Link DLL</label>
@@ -269,7 +295,7 @@ export function ConnectionPanel({
       <div className="panel-note">
         {error ? (
           <span className="error-text">{error}</span>
-        ) : options.mode === "swd" ? (
+        ) : swd ? (
           notes?.swd || "SWD 连接，按项目适配器执行固件校验。"
         ) : (
           notes?.serial || "串口独占连接，请关闭其他占用串口的程序。"

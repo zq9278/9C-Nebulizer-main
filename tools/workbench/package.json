@@ -16,7 +16,7 @@
     "test": "vitest run",
     "test:desktop": "node tests/desktop.cjs",
     "backend:bundle": "python scripts/bundle_backend.py",
-    "dist": "npm run build && npm run backend:bundle && electron-builder --win portable --publish never"
+    "dist": "npm run build && python scripts/build_mist_firmware.py && npm run backend:bundle && electron-builder --win --x64 --dir --publish never && python scripts/package_portable.py"
   },
   "dependencies": {
     "@workbench/charts": "*",
@@ -41,7 +41,7 @@
   "build": {
     "electronDist": "node_modules/electron/dist",
     "appId": "cn.sanitlook.workbench",
-    "productName": "Nebulizer Workbench",
+    "productName": "Nebulizer Studio",
     "directories": {
       "output": "release"
     },
@@ -56,9 +56,23 @@
         "to": "device-backend"
       }
     ],
+    "extraFiles": [
+      {
+        "from": "../../../9C-Nebulizer-mist/build/Release",
+        "to": "firmware",
+        "filter": ["9C-Nebulizer-mist.hex"]
+      },
+      {
+        "from": "../../build/upgrade-release",
+        "to": "firmware",
+        "filter": ["nebulizer_factory.hex", "nebulizer.elf", "nebulizer.nfu"]
+      }
+    ],
     "win": {
+      "icon": "electron/nebulizer.ico",
+      "executableName": "NebulizerStudio",
       "target": "portable",
-      "signAndEditExecutable": false
+      "signExecutable": false
     },
     "artifactName": "Nebulizer-Workbench-${version}-${arch}.${ext}"
   }

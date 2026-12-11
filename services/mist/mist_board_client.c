@@ -30,7 +30,7 @@ static const struct board_gpio *otp_reset_gpio;
 static uint8_t mist_rx_storage[APP_MIST_RX_RING_SIZE];
 static uint8_t next_seq = 1U;
 
-static int mist_board_client_run_otp_reset_sequence(void)
+int mist_board_client_otp_reset_begin(void)
 {
 	int ret;
 
@@ -41,18 +41,40 @@ static int mist_board_client_run_otp_reset_sequence(void)
 	ret = board_gpio_configure(otp_reset_gpio, GPIO_OUTPUT_ACTIVE);
 	if (ret != 0) {
 		LOG_ERR("otp reset gpio output configure failed: %d", ret);
-		return ret;
 	}
+	return ret;
+}
 
-	vTaskDelay(pdMS_TO_TICKS(APP_OTP_RESET_HIGH_MS));
+int mist_board_client_otp_reset_end(void)
+{
+	int ret;
+
+	if ((otp_reset_gpio == NULL) || !board_device_ready(otp_reset_gpio->port)) {
+		return -ENODEV;
+	}
 
 	ret = board_gpio_configure(otp_reset_gpio, GPIO_INPUT);
 	if (ret != 0) {
 		LOG_ERR("otp reset gpio input configure failed: %d", ret);
+	}
+	return ret;
+}
+
+/* 仅用于开机进入主循环前的初始化阶段；运行期启动治疗使用非阻塞 begin/end。 */
+int mist_board_client_trigger_otp_reset(void)
+{
+	int ret = mist_board_client_otp_reset_begin();
+	if (ret != 0) {
 		return ret;
 	}
 
-	return 0;
+	runtime_delay_ms(APP_OTP_RESET_HIGH_MS);
+	return mist_board_client_otp_reset_end();
+}
+
+static uint32_t mist_board_client_cmd_timeout_ms(uint8_t cmd_id)
+{
+	return (cmd_id == MIST_CMD_START) ? APP_MIST_START_TIMEOUT_MS : APP_MIST_CMD_TIMEOUT_MS;
 }
 
 static int mist_board_client_send_now(const struct mist_client_request *req, uint8_t seq)
@@ -67,7 +89,7 @@ static int mist_board_client_send_now(const struct mist_client_request *req, uin
 		return ret;
 	}
 
-	return uart_port_send(&mist_uart_port, frame, frame_len, pdMS_TO_TICKS(50));
+	return uart_port_send_async(&mist_uart_port, frame, frame_len);
 }
 
 static void mist_board_client_set_online(bool online)
@@ -83,18 +105,18 @@ static void mist_board_client_update_fault(uint16_t fault_code)
 {
 	bool was_low_water = mist_status.low_water;
 
-    mist_status.low_water = mist_water_filter_report(&water_filter,
-        fault_code == MIST_FAULT_LOW_WATER, runtime_now_ms());
-    /* Other faults remain immediate. Low-water is qualified in both directions. */
-    mist_status.fault_code = (fault_code == MIST_FAULT_NONE || fault_code == MIST_FAULT_LOW_WATER)
-        ? (mist_status.low_water ? MIST_FAULT_LOW_WATER : MIST_FAULT_NONE) : fault_code;
+	mist_status.low_water = mist_water_filter_report(&water_filter,
+		fault_code == MIST_FAULT_LOW_WATER, runtime_now_ms());
+	/* Other faults remain immediate. Low-water is qualified in both directions. */
+	mist_status.fault_code = (fault_code == MIST_FAULT_NONE || fault_code == MIST_FAULT_LOW_WATER)
+		? (mist_status.low_water ? MIST_FAULT_LOW_WATER : MIST_FAULT_NONE) : fault_code;
 	if (!was_low_water && mist_status.low_water) {
 		LOG_WRN("mist board reported low water");
 	} else if (was_low_water && !mist_status.low_water) {
 		LOG_INF("mist board water restored");
 	}
 
-	if (fault_code == MIST_FAULT_NONE && !mist_status.low_water) {
+	if ((fault_code == MIST_FAULT_NONE) && !mist_status.low_water) {
 		mist_status.safety_locked = false;
 	}
 }
@@ -154,15 +176,18 @@ static void mist_board_client_parser_cb(const struct frame_codec_frame *frame, v
 
 	case MIST_FRAME_TYPE_FAULT:
 		if (packet.data_len >= 2U) {
-			mist_board_client_update_fault((uint16_t)packet.data[0] |
-						       ((uint16_t)packet.data[1] << 8));
-			if (((uint16_t)packet.data[0] | ((uint16_t)packet.data[1] << 8)) == MIST_FAULT_LOW_WATER) {
+			uint16_t fault = (uint16_t)packet.data[0] | ((uint16_t)packet.data[1] << 8);
+			mist_board_client_update_fault(fault);
+			if (fault == MIST_FAULT_LOW_WATER) {
 				mist_status.running = false;
 				mist_status.actual_level = 0U;
 				mist_status.safety_locked = true;
 			}
 		}
-		pending.active = false;
+		/* 异步 FAULT (seq=0) 不得取消正在等待应答的 STOP/SET_LEVEL/START。 */
+		if (pending.active && (packet.seq != 0U) && (packet.seq == pending.seq)) {
+			pending.active = false;
+		}
 		break;
 
 	default:
@@ -175,19 +200,20 @@ int mist_board_client_init(void)
 	int ret;
 
 	memset(&mist_status, 0, sizeof(mist_status));
-    memset(&water_filter, 0, sizeof(water_filter));
+	memset(&water_filter, 0, sizeof(water_filter));
+	memset(&pending, 0, sizeof(pending));
 	otp_reset_gpio = board_get_otp_reset();
 	if (otp_reset_gpio == NULL) {
 		return -ENODEV;
 	}
 
-	ret = mist_board_client_run_otp_reset_sequence();
+	ret = mist_board_client_trigger_otp_reset();
 	if (ret != 0) {
 		return ret;
 	}
 
 	ret = uart_port_init(&mist_uart_port, board_get_mist_uart(), mist_rx_storage,
-				     sizeof(mist_rx_storage), NULL, NULL);
+			     sizeof(mist_rx_storage), NULL, NULL);
 	if (ret != 0) {
 		return ret;
 	}
@@ -196,31 +222,31 @@ int mist_board_client_init(void)
 	return 0;
 }
 
-int mist_board_client_trigger_otp_reset(void)
-{
-	return mist_board_client_run_otp_reset_sequence();
-}
-
 int mist_board_client_submit(const struct mist_client_request *req)
 {
 	int ret;
 
-	if (pending.active) {
+	if (pending.active || uart_port_tx_busy(&mist_uart_port)) {
 		return -EBUSY;
+	}
+
+	uint8_t seq = next_seq++;
+	if (seq == 0U) {
+		seq = next_seq++;
+	}
+
+	ret = mist_board_client_send_now(req, seq);
+	if (ret != 0) {
+		return ret;
 	}
 
 	pending.active = true;
 	pending.request = *req;
-	pending.seq = next_seq++;
+	pending.seq = seq;
 	pending.retries_left = APP_MIST_CMD_RETRY_COUNT;
-	pending.deadline_ms = runtime_now_ms() + APP_MIST_CMD_TIMEOUT_MS;
-	mist_status.desired_level = (req->cmd_id == MIST_CMD_SET_LEVEL) ? req->payload[0] :
-				    mist_status.desired_level;
-
-	ret = mist_board_client_send_now(req, pending.seq);
-	if (ret != 0) {
-		pending.active = false;
-		return ret;
+	pending.deadline_ms = runtime_now_ms() + mist_board_client_cmd_timeout_ms(req->cmd_id);
+	if (req->cmd_id == MIST_CMD_SET_LEVEL) {
+		mist_status.desired_level = req->payload[0];
 	}
 	if (req->cmd_id != MIST_CMD_GET_STATUS) {
 		LOG_INF("mist TX cmd=0x%02x seq=%u level=%u", req->cmd_id,
@@ -230,14 +256,10 @@ int mist_board_client_submit(const struct mist_client_request *req)
 	return 0;
 }
 
-void mist_board_client_process_rx(TickType_t timeout)
+void mist_board_client_process_rx(void)
 {
 	uint8_t buf[64];
 	size_t rd;
-
-	if (uart_port_wait_rx(&mist_uart_port, timeout) != 0) {
-		return;
-	}
 
 	do {
 		rd = uart_port_read(&mist_uart_port, buf, sizeof(buf));
@@ -245,6 +267,11 @@ void mist_board_client_process_rx(TickType_t timeout)
 			ring_frame_parser_feed(&mist_parser, buf, rd);
 		}
 	} while (rd > 0U);
+}
+
+bool mist_board_client_rx_pending(void)
+{
+	return uart_port_rx_available(&mist_uart_port) > 0U;
 }
 
 void mist_board_client_process_timeouts(void)
@@ -256,13 +283,16 @@ void mist_board_client_process_timeouts(void)
 		return;
 	}
 
-	if ((pending.deadline_ms != 0U) && ((int32_t)(pending.deadline_ms - now_ms) > 0)) {
+	if ((int32_t)(pending.deadline_ms - now_ms) > 0) {
 		return;
 	}
 
 	if (pending.retries_left > 0U) {
+		if (uart_port_tx_busy(&mist_uart_port)) {
+			return;
+		}
 		pending.retries_left--;
-		pending.deadline_ms = now_ms + APP_MIST_CMD_TIMEOUT_MS;
+		pending.deadline_ms = now_ms + mist_board_client_cmd_timeout_ms(pending.request.cmd_id);
 		ret = mist_board_client_send_now(&pending.request, pending.seq);
 		if (ret != 0) {
 			LOG_WRN("mist resend failed: %d", ret);
@@ -270,11 +300,19 @@ void mist_board_client_process_timeouts(void)
 		return;
 	}
 
-	LOG_ERR("mist board timeout cmd=0x%02x", pending.request.cmd_id);
 	pending.active = false;
-	mist_status.online = false;
-    water_filter.pending = false;
 	mist_status.consecutive_failures++;
+	if (mist_status.consecutive_failures >= APP_MIST_OFFLINE_FAILURE_THRESHOLD) {
+		LOG_ERR("mist board offline after %u failures (cmd=0x%02x)",
+			(unsigned int)mist_status.consecutive_failures, pending.request.cmd_id);
+		mist_status.online = false;
+		water_filter.pending = false;
+	} else {
+		LOG_WRN("mist board transient timeout cmd=0x%02x (%u/%u)",
+			pending.request.cmd_id,
+			(unsigned int)mist_status.consecutive_failures,
+			(unsigned int)APP_MIST_OFFLINE_FAILURE_THRESHOLD);
+	}
 }
 
 void mist_board_client_get_status(mist_board_status_t *status)

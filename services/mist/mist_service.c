@@ -1,5 +1,6 @@
 #include "mist_service.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include <nebulizer/app_config.h>
@@ -17,11 +18,10 @@ struct mist_service_request {
 	uint16_t payload_len;
 };
 
-static StaticQueue_t mist_req_msgq_control;
-static uint8_t mist_req_msgq_storage[APP_MIST_TX_QUEUE_LEN * sizeof(struct mist_service_request)];
-static QueueHandle_t mist_req_msgq;
-static StaticSemaphore_t mist_lock_storage;
-static SemaphoreHandle_t mist_lock;
+static struct mist_service_request mist_req_ring[APP_MIST_TX_QUEUE_LEN];
+static size_t mist_req_head;
+static size_t mist_req_tail;
+static size_t mist_req_count;
 
 static struct {
 	bool desired_running;
@@ -33,6 +33,7 @@ static struct {
 	bool last_reported_status_valid;
 } mist_ctx;
 
+/* 仅比较业务有意义的状态变化；排除每次轮询都自增的 last_seq，避免每秒刷屏上报。 */
 static bool mist_service_status_changed(const mist_board_status_t *lhs, const mist_board_status_t *rhs)
 {
 	return (lhs->online != rhs->online) ||
@@ -42,27 +43,33 @@ static bool mist_service_status_changed(const mist_board_status_t *lhs, const mi
 	       (lhs->actual_level != rhs->actual_level) ||
 	       (lhs->running != rhs->running) ||
 	       (lhs->fault_code != rhs->fault_code) ||
-	       (lhs->last_seq != rhs->last_seq) ||
-	       (lhs->consecutive_failures != rhs->consecutive_failures);
+	       ((lhs->consecutive_failures > 0U) != (rhs->consecutive_failures > 0U));
 }
 
 static int mist_service_queue(uint8_t cmd_id, const uint8_t *payload, uint16_t payload_len)
 {
-	struct mist_service_request req = { .cmd_id = cmd_id, .payload_len = payload_len };
-
-	if ((payload != NULL) && (payload_len > 0U)) {
-		memcpy(req.payload, payload, payload_len);
+	if ((mist_req_count >= APP_MIST_TX_QUEUE_LEN) || (payload_len > sizeof(mist_req_ring[0].payload))) {
+		return -EAGAIN;
 	}
 
-	return (xQueueSend(mist_req_msgq, &req, 0) == pdPASS ? 0 : -EAGAIN);
+	struct mist_service_request *slot = &mist_req_ring[mist_req_head];
+	slot->cmd_id = cmd_id;
+	slot->payload_len = payload_len;
+	if ((payload != NULL) && (payload_len > 0U)) {
+		memcpy(slot->payload, payload, payload_len);
+	}
+	if (++mist_req_head >= APP_MIST_TX_QUEUE_LEN) {
+		mist_req_head = 0U;
+	}
+	mist_req_count++;
+	return 0;
 }
 
 int mist_service_init(void)
 {
-	mist_req_msgq = xQueueCreateStatic(APP_MIST_TX_QUEUE_LEN, sizeof(struct mist_service_request), mist_req_msgq_storage, &mist_req_msgq_control);
-	configASSERT(mist_req_msgq != NULL);
-	mist_lock = xSemaphoreCreateMutexStatic(&mist_lock_storage);
-	configASSERT(mist_lock != NULL);
+	mist_req_head = 0U;
+	mist_req_tail = 0U;
+	mist_req_count = 0U;
 	memset(&mist_ctx, 0, sizeof(mist_ctx));
 	return mist_board_client_init();
 }
@@ -73,7 +80,6 @@ int mist_service_set_desired(bool running, mist_level_t level)
 	uint16_t payload_len;
 	int ret = 0;
 
-	xSemaphoreTake(mist_lock, portMAX_DELAY);
 	mist_ctx.desired_running = running;
 	mist_ctx.desired_level = level;
 
@@ -84,7 +90,6 @@ int mist_service_set_desired(bool running, mist_level_t level)
 			mist_ctx.last_level = level;
 		} else {
 			/* Do not enqueue START ahead of its required SET_LEVEL. */
-			xSemaphoreGive(mist_lock);
 			return ret;
 		}
 	}
@@ -96,7 +101,6 @@ int mist_service_set_desired(bool running, mist_level_t level)
 		}
 	}
 
-	xSemaphoreGive(mist_lock);
 	return ret;
 }
 
@@ -104,10 +108,8 @@ int mist_service_request_stop(void)
 {
 	int ret;
 
-	xSemaphoreTake(mist_lock, portMAX_DELAY);
 	mist_ctx.desired_running = false;
 	if (!mist_ctx.last_running) {
-		xSemaphoreGive(mist_lock);
 		return 0;
 	}
 
@@ -116,8 +118,17 @@ int mist_service_request_stop(void)
 		mist_ctx.last_running = false;
 	}
 
-	xSemaphoreGive(mist_lock);
 	return ret;
+}
+
+int mist_service_otp_reset_begin(void)
+{
+	return mist_board_client_otp_reset_begin();
+}
+
+int mist_service_otp_reset_end(void)
+{
+	return mist_board_client_otp_reset_end();
 }
 
 int mist_service_trigger_otp_reset(void)
@@ -127,55 +138,73 @@ int mist_service_trigger_otp_reset(void)
 
 static void mist_service_process_tx(void)
 {
-	struct mist_service_request req;
-	/* Only this task consumes the queue. Keep the head until the client has
-	 * accepted it; -EBUSY means an earlier command still awaits its reply. */
-	if (xQueuePeek(mist_req_msgq, &req, 0) != pdPASS) {
+	if (mist_req_count == 0U) {
 		return;
 	}
+
+	const struct mist_service_request *req = &mist_req_ring[mist_req_tail];
 	struct mist_client_request client_req = {
-		.cmd_id = req.cmd_id,
-		.payload_len = req.payload_len,
+		.cmd_id = req->cmd_id,
+		.payload_len = req->payload_len,
 	};
-	memcpy(client_req.payload, req.payload, req.payload_len);
+	if (req->payload_len > 0U) {
+		memcpy(client_req.payload, req->payload, req->payload_len);
+	}
+
 	int ret = mist_board_client_submit(&client_req);
 	if (ret == 0) {
-		(void)xQueueReceive(mist_req_msgq, &req, 0);
+		if (++mist_req_tail >= APP_MIST_TX_QUEUE_LEN) {
+			mist_req_tail = 0U;
+		}
+		mist_req_count--;
 	} else if (ret != -EBUSY) {
-		LOG_WRN("mist send deferred cmd=0x%02x error=%d", req.cmd_id, ret);
+		LOG_WRN("mist send deferred cmd=0x%02x error=%d", req->cmd_id, ret);
 	}
 }
 
-void mist_service_process_task(void)
+/* 裸机单步雾化板通信驱动：零阻塞完成收包、超时重发、命令发包、安全停机闭环与状态上报。 */
+void mist_service_poll(void)
 {
 	mist_board_status_t status;
+	uint32_t now_ms = runtime_now_ms();
 
-	while (true) {
-		mist_board_client_process_rx(pdMS_TO_TICKS(20));
-		mist_board_client_process_timeouts();
+	mist_board_client_process_rx();
+	mist_board_client_process_timeouts();
+	mist_service_process_tx();
 
+	mist_board_client_get_status(&status);
+	app_context_set_mist_status(&status);
+
+	/* 闭环安全停机兜底：期望停机但雾化板仍上报运行中，且队列空闲时补发 STOP。 */
+	if (!mist_ctx.desired_running && status.online && status.running && (mist_req_count == 0U)) {
+		(void)mist_service_queue(MIST_CMD_STOP, NULL, 0U);
 		mist_service_process_tx();
+	}
 
-			if ((int32_t)(runtime_now_ms() - mist_ctx.last_status_poll_ms) >= 1000) {
-				(void)mist_service_queue(MIST_CMD_GET_STATUS, NULL, 0U);
-				mist_ctx.last_status_poll_ms = runtime_now_ms();
-			}
+	/* 仅在发送队列空闲时触发周期性状态查询，避免离线时 GET_STATUS 挤爆队列阻塞 STOP。 */
+	if ((mist_req_count == 0U) &&
+	    ((int32_t)(now_ms - mist_ctx.last_status_poll_ms) >= 1000)) {
+		(void)mist_service_queue(MIST_CMD_GET_STATUS, NULL, 0U);
+		mist_ctx.last_status_poll_ms = now_ms;
+		mist_service_process_tx();
+	}
 
-			mist_board_client_get_status(&status);
-			app_context_set_mist_status(&status);
-			if (!mist_ctx.last_reported_status_valid ||
-			    mist_service_status_changed(&status, &mist_ctx.last_reported_status)) {
-				app_event_t evt = {
-					.type = APP_EVT_MIST_STATUS,
-					.data.mist_status = status,
-				};
+	if (!mist_ctx.last_reported_status_valid ||
+	    mist_service_status_changed(&status, &mist_ctx.last_reported_status)) {
+		app_event_t evt = {
+			.type = APP_EVT_MIST_STATUS,
+			.data.mist_status = status,
+		};
 
-				(void)app_event_submit(&evt);
-				mist_ctx.last_reported_status = status;
-				mist_ctx.last_reported_status_valid = true;
-			}
-			vTaskDelay(pdMS_TO_TICKS(10));
-		}
+		(void)app_event_submit(&evt);
+		mist_ctx.last_reported_status = status;
+		mist_ctx.last_reported_status_valid = true;
+	}
+}
+
+bool mist_service_has_pending_work(void)
+{
+	return mist_board_client_rx_pending();
 }
 
 void mist_service_get_status(mist_board_status_t *status)

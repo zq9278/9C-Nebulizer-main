@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 export function Panel({
   title,
   description,
@@ -57,18 +57,44 @@ export function NumberInput({
   step?: number;
   disabled?: boolean;
 }) {
+  const [text, setText] = useState(Number.isFinite(value) ? String(value) : "");
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setText(Number.isFinite(value) ? String(value) : "");
+    }
+  }, [value, focused]);
+
   return (
     <input
       type="number"
-      value={value}
+      value={focused ? text : Number.isFinite(value) ? String(value) : ""}
       min={min}
       max={max}
       step={step}
       disabled={disabled}
+      onFocus={() => {
+        setText(Number.isFinite(value) ? String(value) : "");
+        setFocused(true);
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = Number(text);
+        if (text.trim() !== "" && Number.isFinite(parsed)) {
+          const clamped = Math.max(min, Math.min(max, parsed));
+          if (clamped !== value) onChange(clamped);
+          setText(String(clamped));
+        } else {
+          setText(Number.isFinite(value) ? String(value) : "");
+        }
+      }}
       onWheel={(e) => e.currentTarget.blur()}
       onChange={(e) => {
+        const raw = e.currentTarget.value;
+        setText(raw);
         const v = e.currentTarget.valueAsNumber;
-        if (Number.isFinite(v)) onChange(v);
+        if (raw.trim() !== "" && Number.isFinite(v)) onChange(v);
       }}
     />
   );

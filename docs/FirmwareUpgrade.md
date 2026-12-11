@@ -58,15 +58,14 @@ Boot 写入接口只接受 App 和记录区地址。建议生产烧录时为 Boo
 USART1 接线为 PB6 TX、PB7 RX、GND，115200 / 8N1。PC 使用匹配的串口电平接口。
 升级期间该串口只能由一个上位机占用；原串口屏也不能同时向该总线发送控制帧。
 
-安装上位机依赖，启动原程序：
+安装上位机依赖，启动 Electron 工作台：
 
 ```powershell
-python -m pip install -r tools/nebulizer_debug/requirements.txt
+python -m pip install -r tools/workbench/backend/requirements.txt
 .\tools\run_debug_host.ps1
 ```
 
 在调试工作台先断开 SWD 会话，再点击“固件升级（串口）”。
-原串口上位机的 **Firmware Update** 按钮也打开同一个窗口，并先关闭原串口轮询。
 选择上位机通信 COM 口及 `.nfu`，点击“开始升级（覆盖旧 App）”。
 升级器在打开串口前校验包头、长度、产品标识、链接地址、向量和 CRC32。
 若设备已在 Boot，直接握手；否则发送 ENTER_BOOT，再以 Boot INFO 回包确认切换成功。

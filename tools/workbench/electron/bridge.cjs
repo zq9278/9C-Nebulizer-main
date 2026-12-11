@@ -59,12 +59,15 @@ class HardwareBridge extends EventEmitter {
           });
         }
       });
-    this.child.stderr.on("data", (data) =>
-      this.emit("event", "log", {
-        level: "info",
-        message: String(data).trim().slice(0, 2000),
-      }),
-    );
+    this.child.stderr.on("data", (data) => {
+      const message = String(data).trim().slice(0, 2000);
+      if (message) {
+        this.emit("event", "log", {
+          level: "info",
+          message,
+        });
+      }
+    });
     const failed = (error) => {
       for (const task of this.pending.values()) {
         clearTimeout(task.timer);
@@ -94,7 +97,7 @@ class HardwareBridge extends EventEmitter {
     );
   }
   request(method, params = {}) {
-    const job = method === "factory" || method === "update";
+    const job = ["factory", "update", "mist", "verify-mist"].includes(method);
     if (job && this.busy) return Promise.reject(Error("已有安装作业"));
     this.start();
     const id = ++this.id;
@@ -106,9 +109,7 @@ class HardwareBridge extends EventEmitter {
           this.pending.delete(id);
           reject(Error("后台应答超时；设备结果未知，请勿重复安装"));
         },
-        method === "factory" || method === "update"
-          ? 15 * 60 * 1000
-          : 90 * 1000,
+        job ? 15 * 60 * 1000 : 90 * 1000,
       );
       this.pending.set(id, {
         resolve: (value) => {
@@ -127,17 +128,34 @@ class HardwareBridge extends EventEmitter {
           if (error) {
             clearTimeout(timer);
             this.pending.delete(id);
+            if (job) this.busy = false;
             reject(error);
           }
         },
       );
     });
   }
+  kill() {
+    if (this.child && !this.child.killed) {
+      try {
+        this.child.kill();
+      } catch {
+        // Ignore process already exited.
+      }
+    }
+  }
   async close() {
     this.closing = true;
     if (this.child) {
-      await this.request("shutdown").catch(() => {});
-      this.child?.stdin.end();
+      await Promise.race([
+        this.request("shutdown").catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 900)),
+      ]);
+      try {
+        this.child?.stdin.end();
+      } catch {
+        // Ignore broken pipe on shutdown.
+      }
     }
   }
 }

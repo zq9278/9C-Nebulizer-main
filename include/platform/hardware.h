@@ -38,5 +38,7 @@ int board_i2c_write_read(const struct board_device *dev, uint16_t address,
 int board_hardware_init(void);
 uint32_t board_time_us(void);
 void board_emergency_off(void);
+void board_watchdog_init(uint32_t timeout_ms);
+void board_watchdog_feed(void);
 extern UART_HandleTypeDef board_host_uart, board_debug_uart, board_mist_uart;
 #endif
