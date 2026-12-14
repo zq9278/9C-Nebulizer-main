@@ -13,6 +13,7 @@ typedef uint32_t gpio_flags_t;
 #define GPIO_PULL_UP BIT(4)
 #define GPIO_PULL_DOWN BIT(5)
 #define GPIO_INT_EDGE_BOTH BIT(6)
+#define GPIO_INT_EDGE_FALLING BIT(7)
 struct board_gpio { const struct board_device *port; uint8_t pin; gpio_flags_t flags; };
 struct board_pwm { const struct board_device *dev; uint32_t channel; uint32_t period; };
 struct board_adc { const struct board_device *dev; uint32_t channel; uint8_t resolution; };

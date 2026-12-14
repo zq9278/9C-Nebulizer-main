@@ -21,7 +21,35 @@ static struct {
 	bool mist_offline_logged;
 	bool outlet_overtemp_logged;
 	bool heartbeat_timeout_logged;
+	bool fan_stall_logged;
+	bool outlet_blocked_logged;
 } safety_log_state;
+
+/*
+ * 风机停转/断线保护、PA4 转速堵口检测与热力学堵水兜底状态。
+ */
+#define SAFETY_THERMAL_HIST_LEN 21U /* 20 秒滑窗（1 秒 1 点 + 当前点） */
+
+static struct {
+	uint8_t last_fan_pct;
+	uint32_t stall_blank_until_ms;
+	uint32_t block_blank_until_ms;
+	bool stall_pending;
+	uint32_t stall_since_ms;
+	bool block_rpm_pending;
+	uint32_t block_rpm_since_ms;
+
+	bool ambient_valid;
+	int16_t ambient_deci_c;
+	bool hot_active;
+	uint32_t hot_start_ms;
+	uint32_t last_hist_sample_ms;
+	int16_t outlet_hist[SAFETY_THERMAL_HIST_LEN];
+	uint8_t hist_head;
+	uint8_t hist_count;
+	bool block_thermal_pending;
+	uint32_t block_thermal_since_ms;
+} safety_airflow_state;
 
 /*
  * 盖子与缺水恢复锁存状态（裸机主循环串行访问，无需互斥锁）。
@@ -99,6 +127,218 @@ static void safety_service_clear_latches(void)
 	safety_cover_state.mist_low_water_pause_latched = false;
 }
 
+static void safety_airflow_reset_fan(void)
+{
+	safety_airflow_state.last_fan_pct = 0U;
+	safety_airflow_state.stall_pending = false;
+	safety_airflow_state.block_rpm_pending = false;
+}
+
+static void safety_airflow_reset_thermal(void)
+{
+	safety_airflow_state.hot_active = false;
+	safety_airflow_state.hist_head = 0U;
+	safety_airflow_state.hist_count = 0U;
+	safety_airflow_state.block_thermal_pending = false;
+}
+
+static uint16_t safety_fan_block_threshold_rpm(uint8_t fan_pct)
+{
+	if (fan_pct <= FAN_LEVEL_LOW_PERCENT) {
+		return APP_FAN_BLOCK_LOW_THR_RPM;
+	}
+	if (fan_pct <= FAN_LEVEL_MID_PERCENT) {
+		uint32_t span = FAN_LEVEL_MID_PERCENT - FAN_LEVEL_LOW_PERCENT;
+		uint32_t delta = APP_FAN_BLOCK_MID_THR_RPM - APP_FAN_BLOCK_LOW_THR_RPM;
+
+		return (uint16_t)(APP_FAN_BLOCK_LOW_THR_RPM +
+				  ((uint32_t)(fan_pct - FAN_LEVEL_LOW_PERCENT) * delta) / span);
+	}
+	if (fan_pct <= FAN_LEVEL_HIGH_PERCENT) {
+		uint32_t span = FAN_LEVEL_HIGH_PERCENT - FAN_LEVEL_MID_PERCENT;
+		uint32_t delta = APP_FAN_BLOCK_HIGH_THR_RPM - APP_FAN_BLOCK_MID_THR_RPM;
+
+		return (uint16_t)(APP_FAN_BLOCK_MID_THR_RPM +
+				  ((uint32_t)(fan_pct - FAN_LEVEL_MID_PERCENT) * delta) / span);
+	}
+
+	return (uint16_t)(APP_FAN_BLOCK_HIGH_THR_RPM +
+			  (uint32_t)(fan_pct - FAN_LEVEL_HIGH_PERCENT) *
+			  APP_FAN_BLOCK_BOOST_SLOPE_RPM_PER_PCT);
+}
+
+static fault_code_t safety_service_check_airflow(const telemetry_status_t *status,
+						 uint32_t now_ms,
+						 bool running)
+{
+	int16_t pb11 = status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1];
+	int16_t pa5 = status->sensors.ntc_deci_c[BOARD_NTC_KETTLE];
+
+	/* 冷机待机/预热初段记录室温基准，供热力学堵水兜底判据计算传热效率。 */
+	if ((status->state != TREATMENT_STATE_RUNNING_HOT) &&
+	    (pa5 < 450) &&
+	    (pb11 >= APP_HEAT_AMBIENT_MIN_DECI_C) &&
+	    (pb11 <= APP_HEAT_AMBIENT_MAX_DECI_C)) {
+		safety_airflow_state.ambient_deci_c = pb11;
+		safety_airflow_state.ambient_valid = true;
+	}
+
+	/* 仅在正式治疗/预热运行且非维护模式时监测；维护模式下允许上位机做堵口转速标定。 */
+	if (!running || status->maintenance.active) {
+		safety_airflow_reset_fan();
+		safety_airflow_reset_thermal();
+		safety_log_state.fan_stall_logged = false;
+		safety_log_state.outlet_blocked_logged = false;
+		return FAULT_NONE;
+	}
+
+	uint8_t fan_pct = status->fan_diag.output_percent;
+	uint16_t fan_rpm = status->sensors.fan_rpm;
+
+	if (fan_pct < FAN_LEVEL_LOW_PERCENT) {
+		safety_airflow_reset_fan();
+	} else {
+		if (safety_airflow_state.last_fan_pct == 0U) {
+			/* 风机刚从 0% 起转：屏蔽起转爬坡期 */
+			safety_airflow_state.stall_blank_until_ms = now_ms + APP_FAN_STARTUP_GRACE_MS;
+			safety_airflow_state.block_blank_until_ms = now_ms + APP_FAN_BLOCK_STEP_BLANK_MS;
+			safety_airflow_state.stall_pending = false;
+			safety_airflow_state.block_rpm_pending = false;
+		} else if (fan_pct < safety_airflow_state.last_fan_pct) {
+			/* 降档或降温加速回落：叶轮惯性减速需 3~4s，屏蔽堵口高转速判据防误报 */
+			safety_airflow_state.block_blank_until_ms = now_ms + APP_FAN_BLOCK_STEP_BLANK_MS;
+			safety_airflow_state.block_rpm_pending = false;
+		}
+		safety_airflow_state.last_fan_pct = fan_pct;
+
+		/* 1. PA4 风机停转 / 断线保护 */
+		if ((int32_t)(now_ms - safety_airflow_state.stall_blank_until_ms) >= 0) {
+			if (fan_rpm < APP_FAN_STALL_MIN_RPM) {
+				if (!safety_airflow_state.stall_pending) {
+					safety_airflow_state.stall_pending = true;
+					safety_airflow_state.stall_since_ms = now_ms;
+				} else if ((uint32_t)(now_ms - safety_airflow_state.stall_since_ms) >=
+					   APP_FAN_STALL_DEBOUNCE_MS) {
+					if (!safety_log_state.fan_stall_logged) {
+						LOG_ERR("fan stall/disconnected: pwm=%u%% rpm=%u",
+							(unsigned int)fan_pct,
+							(unsigned int)fan_rpm);
+						safety_log_state.fan_stall_logged = true;
+					}
+					return FAULT_FAN_STALL;
+				}
+			} else {
+				safety_airflow_state.stall_pending = false;
+			}
+		}
+
+		/* 2. PA4 转速堵口检测（离心风机堵死卸荷转速飙升） */
+#if APP_FAN_BLOCK_DETECT_ENABLED
+		if ((fan_pct <= APP_FAN_BLOCK_MAX_PWM_PCT) &&
+		    ((int32_t)(now_ms - safety_airflow_state.block_blank_until_ms) >= 0)) {
+			uint16_t thr_rpm = safety_fan_block_threshold_rpm(fan_pct);
+
+			if (fan_rpm >= thr_rpm) {
+				if (!safety_airflow_state.block_rpm_pending) {
+					safety_airflow_state.block_rpm_pending = true;
+					safety_airflow_state.block_rpm_since_ms = now_ms;
+				} else if ((uint32_t)(now_ms - safety_airflow_state.block_rpm_since_ms) >=
+					   APP_FAN_BLOCK_RPM_DEBOUNCE_MS) {
+					if (!safety_log_state.outlet_blocked_logged) {
+						LOG_ERR("outlet blocked (fan rpm): pwm=%u%% rpm=%u thr=%u",
+							(unsigned int)fan_pct,
+							(unsigned int)fan_rpm,
+							(unsigned int)thr_rpm);
+						safety_log_state.outlet_blocked_logged = true;
+					}
+					return FAULT_OUTLET_BLOCKED;
+				}
+			} else {
+				safety_airflow_state.block_rpm_pending = false;
+			}
+		}
+#endif
+	}
+
+	/* 3. 热力学堵水兜底判据（仅热雾正式治疗且开雾开风时生效，防半堵或风扇老化漏报） */
+	if ((status->state != TREATMENT_STATE_RUNNING_HOT) ||
+	    (status->config.mist_level == MIST_LEVEL_UI_OFF) ||
+	    (status->config.air_level == AIR_LEVEL_OFF)) {
+		safety_airflow_reset_thermal();
+		return FAULT_NONE;
+	}
+
+	if (!safety_airflow_state.hot_active) {
+		safety_airflow_state.hot_active = true;
+		safety_airflow_state.hot_start_ms = now_ms;
+		safety_airflow_state.last_hist_sample_ms = now_ms;
+		safety_airflow_state.outlet_hist[0] = pb11;
+		safety_airflow_state.hist_head = 1U;
+		safety_airflow_state.hist_count = 1U;
+		safety_airflow_state.block_thermal_pending = false;
+		if (!safety_airflow_state.ambient_valid) {
+			int16_t fallback_amb = pb11;
+
+			if (fallback_amb < APP_HEAT_AMBIENT_MIN_DECI_C) {
+				fallback_amb = APP_HEAT_AMBIENT_MIN_DECI_C;
+			} else if (fallback_amb > APP_HEAT_AMBIENT_MAX_DECI_C) {
+				fallback_amb = APP_HEAT_AMBIENT_DEFAULT_DECI_C;
+			}
+			safety_airflow_state.ambient_deci_c = fallback_amb;
+			safety_airflow_state.ambient_valid = true;
+		}
+		return FAULT_NONE;
+	}
+
+	if ((uint32_t)(now_ms - safety_airflow_state.last_hist_sample_ms) >= 1000U) {
+		safety_airflow_state.last_hist_sample_ms = now_ms;
+		safety_airflow_state.outlet_hist[safety_airflow_state.hist_head] = pb11;
+		safety_airflow_state.hist_head =
+			(uint8_t)((safety_airflow_state.hist_head + 1U) % SAFETY_THERMAL_HIST_LEN);
+		if (safety_airflow_state.hist_count < SAFETY_THERMAL_HIST_LEN) {
+			safety_airflow_state.hist_count++;
+		}
+	}
+
+	if (((uint32_t)(now_ms - safety_airflow_state.hot_start_ms) >=
+	     APP_THERMAL_BLOCK_MIN_HOT_MS) &&
+	    (safety_airflow_state.hist_count >= SAFETY_THERMAL_HIST_LEN)) {
+		int16_t pb11_20s_ago = safety_airflow_state.outlet_hist[safety_airflow_state.hist_head];
+		int16_t rise_20s = pb11 - pb11_20s_ago;
+		int16_t target = (int16_t)status->config.target_temp_deci_c;
+		int16_t amb = safety_airflow_state.ambient_deci_c;
+		int16_t pot_above_amb = pa5 - amb;
+		int16_t out_above_amb = pb11 - amb;
+		bool thermal_cond =
+			(pa5 >= APP_THERMAL_BLOCK_MIN_POT_DECI_C) &&
+			((pa5 - pb11) >= APP_THERMAL_BLOCK_MIN_DIFF_DECI_C) &&
+			((target - pb11) >= APP_THERMAL_BLOCK_MIN_ERR_DECI_C) &&
+			(rise_20s <= APP_THERMAL_BLOCK_MAX_RISE_20S_DECI_C) &&
+			(pot_above_amb > 10) &&
+			((int32_t)out_above_amb * 1000 <
+			 (int32_t)pot_above_amb * APP_THERMAL_BLOCK_MAX_ETA_PERMILLE);
+
+		if (thermal_cond) {
+			if (!safety_airflow_state.block_thermal_pending) {
+				safety_airflow_state.block_thermal_pending = true;
+				safety_airflow_state.block_thermal_since_ms = now_ms;
+			} else if ((uint32_t)(now_ms - safety_airflow_state.block_thermal_since_ms) >=
+				   APP_THERMAL_BLOCK_DEBOUNCE_MS) {
+				if (!safety_log_state.outlet_blocked_logged) {
+					LOG_ERR("outlet blocked (thermal backup): pa5=%d pb11=%d tgt=%d rise20s=%d",
+						(int)pa5, (int)pb11, (int)target, (int)rise_20s);
+					safety_log_state.outlet_blocked_logged = true;
+				}
+				return FAULT_OUTLET_BLOCKED;
+			}
+		} else {
+			safety_airflow_state.block_thermal_pending = false;
+		}
+	}
+
+	return FAULT_NONE;
+}
+
 static bool safety_service_is_running(treatment_state_t state)
 {
 	return (state == TREATMENT_STATE_PREHEATING) ||
@@ -128,11 +368,14 @@ int safety_service_init(void)
 {
 	memset(&safety_cover_state, 0, sizeof(safety_cover_state));
 	memset(&safety_log_state, 0, sizeof(safety_log_state));
+	memset(&safety_airflow_state, 0, sizeof(safety_airflow_state));
 	return 0;
 }
 
 void safety_service_enter_safe_state(fault_code_t reason)
 {
+	safety_airflow_reset_fan();
+	safety_airflow_reset_thermal();
 	heat_control_stop();
 	mist_service_request_stop();
 	fan_control_stop();
@@ -140,6 +383,7 @@ void safety_service_enter_safe_state(fault_code_t reason)
 		return;
 	}
 
+	heat_control_reset_posture();
 	app_context_set_fault(reason);
 }
 
@@ -159,6 +403,8 @@ struct safety_result safety_service_poll(void)
 
 	if (status.state == TREATMENT_STATE_BOOT) {
 		safety_service_clear_latches();
+		safety_airflow_reset_fan();
+		safety_airflow_reset_thermal();
 		return result;
 	}
 
@@ -300,6 +546,12 @@ struct safety_result safety_service_poll(void)
 	}
 
 	safety_log_state.mist_offline_logged = false;
+
+	fault_code_t airflow_fault = safety_service_check_airflow(&status, now_ms, running);
+	if (airflow_fault != FAULT_NONE) {
+		safety_service_raise_fault(&result, &status, airflow_fault);
+		return result;
+	}
 
 	/* Closing a lid that was opened during treatment must not resume by
 	 * itself. Only the separately latched low-water refill flow may resume. */

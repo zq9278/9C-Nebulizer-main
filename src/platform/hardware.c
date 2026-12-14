@@ -8,6 +8,8 @@ I2C_HandleTypeDef board_eeprom_i2c;
 TIM_HandleTypeDef board_fan_timer;
 static const struct board_device *zcd_port;
 static struct board_gpio_callback *zcd_callback;
+static const struct board_device *fan_tach_port;
+static struct board_gpio_callback *fan_tach_callback;
 static volatile uint32_t time_high;
 
 static void gpio_init(GPIO_TypeDef *port, uint32_t pins, uint32_t mode, uint32_t pull, uint32_t af)
@@ -57,26 +59,49 @@ void board_gpio_callback_init(struct board_gpio_callback *cb,
 }
 int board_gpio_callback_add(const struct board_device *dev, struct board_gpio_callback *cb)
 {
-    if (!dev || !cb || cb->pins != GPIO_PIN_2) return -EINVAL;
-    zcd_port = dev;
-    zcd_callback = cb;
-    return 0;
+    if (!dev || !cb) return -EINVAL;
+    if (cb->pins == GPIO_PIN_2) {
+        zcd_port = dev;
+        zcd_callback = cb;
+        return 0;
+    }
+    if (cb->pins == GPIO_PIN_4) {
+        fan_tach_port = dev;
+        fan_tach_callback = cb;
+        return 0;
+    }
+    return -EINVAL;
 }
 int board_gpio_callback_remove(const struct board_device *dev, struct board_gpio_callback *cb)
 {
     (void)dev;
     if (zcd_callback == cb) zcd_callback = NULL;
+    if (fan_tach_callback == cb) fan_tach_callback = NULL;
     return 0;
 }
 int board_gpio_interrupt_configure(const struct board_gpio *gpio, uint32_t flags)
 {
-    if (!board_gpio_ready(gpio) || gpio->pin != 2 || flags != GPIO_INT_EDGE_BOTH) return -EINVAL;
-    gpio_init(gpio->port->instance, BIT(gpio->pin), GPIO_MODE_IT_RISING_FALLING, GPIO_NOPULL, 0);
-    __HAL_GPIO_EXTI_CLEAR_RISING_IT(GPIO_PIN_2);
-    __HAL_GPIO_EXTI_CLEAR_FALLING_IT(GPIO_PIN_2);
-    HAL_NVIC_SetPriority(EXTI2_3_IRQn, 0, 0);
-    HAL_NVIC_EnableIRQ(EXTI2_3_IRQn);
-    return 0;
+    if (!board_gpio_ready(gpio)) return -EINVAL;
+    if (gpio->pin == 2 && flags == GPIO_INT_EDGE_BOTH) {
+        gpio_init(gpio->port->instance, BIT(gpio->pin), GPIO_MODE_IT_RISING_FALLING, GPIO_NOPULL, 0);
+        __HAL_GPIO_EXTI_CLEAR_RISING_IT(GPIO_PIN_2);
+        __HAL_GPIO_EXTI_CLEAR_FALLING_IT(GPIO_PIN_2);
+        HAL_NVIC_SetPriority(EXTI2_3_IRQn, 0, 0);
+        HAL_NVIC_EnableIRQ(EXTI2_3_IRQn);
+        return 0;
+    }
+    if (gpio->pin == 4 && flags == GPIO_INT_EDGE_FALLING) {
+        uint32_t pull = (gpio->flags & GPIO_PULL_UP) ? GPIO_PULLUP :
+            ((gpio->flags & GPIO_PULL_DOWN) ? GPIO_PULLDOWN : GPIO_NOPULL);
+        gpio_init(gpio->port->instance, BIT(gpio->pin), GPIO_MODE_IT_FALLING, pull, 0);
+        __HAL_GPIO_EXTI_CLEAR_RISING_IT(GPIO_PIN_4);
+        __HAL_GPIO_EXTI_CLEAR_FALLING_IT(GPIO_PIN_4);
+        /* Lowest NVIC priority (3) so 4-wire fan FG pulses never jitter ZCD/TIM15/UART. */
+        HAL_NVIC_SetPriority(EXTI4_15_IRQn, 3, 0);
+        HAL_NVIC_EnableIRQ(EXTI4_15_IRQn);
+        return 0;
+    }
+    return -EINVAL;
 }
 void EXTI2_3_IRQHandler(void)
 {
@@ -84,6 +109,15 @@ void EXTI2_3_IRQHandler(void)
     EXTI->RPR1 = pending;
     EXTI->FPR1 = pending;
     if (pending && zcd_callback) zcd_callback->handler(zcd_port, zcd_callback, pending);
+}
+void EXTI4_15_IRQHandler(void)
+{
+    uint32_t pending = (EXTI->RPR1 | EXTI->FPR1) & GPIO_PIN_4;
+    if (pending) {
+        EXTI->RPR1 = pending;
+        EXTI->FPR1 = pending;
+        if (fan_tach_callback) fan_tach_callback->handler(fan_tach_port, fan_tach_callback, pending);
+    }
 }
 
 /* TIM15 is a continuously running 1 MHz clock. Extend its 16-bit counter. */

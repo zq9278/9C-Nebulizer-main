@@ -15,10 +15,17 @@ import {
 import {
   identifyThermalSystem,
   computeCascadePid,
+  fitThermalMap3x3,
   formatAppConfigSnippet,
   isStageSettled,
   type AutoTunePoint,
 } from "../src/projects/nebulizer/autotune";
+import {
+  analyzeFanBlockage,
+  fanBlockageCsv,
+  parseFanBlockageCsv,
+  type FanSamplePoint,
+} from "../src/projects/nebulizer/fanBlockage";
 describe("generic sample buffer", () => {
   it("retains ordered history when the ring wraps", () => {
     const b = new SampleBuffer(3);
@@ -108,6 +115,8 @@ describe("Nebulizer adapter", () => {
       "正式治疗开始",
     );
     expect(formatDeviceEvent({ type: 2, code: 8 })).toContain("过温");
+    expect(formatDeviceEvent({ type: 2, code: 18 })).toContain("出雾口堵塞");
+    expect(formatDeviceEvent({ type: 2, code: 19 })).toContain("风机停转/断线");
     expect(formatDeviceEvent({ type: 3, code: 0xe1 })).toContain("释放控制权");
     expect(mistFaultLabel(0)).toBe("正常");
     expect(mistFaultLabel(9)).toBe("缺水");
@@ -120,7 +129,7 @@ describe("Nebulizer adapter", () => {
     expect(encoded.command).toBe(0x29);
     expect(
       new DataView(Uint8Array.from(encoded.payload).buffer).getInt32(0, true),
-    ).toBe(2500);
+    ).toBe(1600);
     const innerEncoded = pidCommand(inner, defaultParams);
     expect(innerEncoded.command).toBe(0x34);
     expect(
@@ -128,7 +137,7 @@ describe("Nebulizer adapter", () => {
         0,
         true,
       ),
-    ).toBe(8000);
+    ).toBe(2400);
     expect(() =>
       pidCommand(fan, { ...defaultParams, fan_kp: 21 }),
     ).toThrow();
@@ -245,8 +254,46 @@ describe("Cascade thermal system identification & Auto-Tune", () => {
     expect(pidCommand(fan, candidateParams).command).toBe(0x32);
 
     const snippet = formatAppConfigSnippet(id, fastPid);
-    expect(snippet).toContain("APP_HEAT_FF_POT_MIST_HIGH_DECI_C");
+    expect(snippet).toContain("APP_HEAT_ETA_MAP_DEFAULT_INIT");
+    expect(snippet).toContain("APP_HEAT_POWER_FF_MAP_DEFAULT_INIT");
     expect(snippet).toContain("APP_HEAT_PID_OUTPUT_MAX_PERMILLE");
+  });
+
+  it("fits all 9 (mist x air) modes cleanly from 4 corners via exact bilinear regression", () => {
+    // Ground-truth surface with cross-coupling: eta = 420 - 25*u - 12*v - 6*u*v
+    const corners = [
+      { label: "低雾/低风", mistLevel: 1, airLevel: 1, eta: 0.451, pwr: 5.5 },
+      { label: "低雾/高风", mistLevel: 1, airLevel: 3, eta: 0.439, pwr: 7.2 },
+      { label: "高雾/低风", mistLevel: 3, airLevel: 1, eta: 0.413, pwr: 8.8 },
+      { label: "高雾/高风", mistLevel: 3, airLevel: 3, eta: 0.377, pwr: 11.4 },
+    ];
+    const ops = corners.map((c) => ({
+      label: c.label,
+      mistLevel: c.mistLevel,
+      airLevel: c.airLevel,
+      targetC: 42,
+      steadyOutletC: 42,
+      steadyPotC: 24 + 18 / c.eta,
+      steadyHeatPct: c.pwr,
+      steadyFanPct: c.airLevel === 1 ? 30 : 40,
+      efficiency: c.eta,
+      requiredPotFor42C: 24 + 18 / c.eta,
+      requiredPowerFor42Pct: c.pwr,
+      powerSaturated: false,
+    }));
+    const tm = fitThermalMap3x3(ops, 24)!;
+    expect(tm.fitMode).toBe("bilinear4");
+    expect(tm.etaPermille[0][0]).toBe(451);
+    expect(tm.etaPermille[0][2]).toBe(439);
+    expect(tm.etaPermille[2][0]).toBe(413);
+    expect(tm.etaPermille[2][2]).toBe(377);
+    // Center cell (u=0, v=0) must recover exact mean = 420!
+    expect(tm.etaPermille[1][1]).toBe(420);
+    // Edge midpoints: (low mist, mid air) = (451+439)/2 = 445; (high mist, mid air) = (413+377)/2 = 395
+    expect(tm.etaPermille[0][1]).toBe(445);
+    expect(tm.etaPermille[2][1]).toBe(395);
+    expect(tm.measuredMask[0][0]).toBe(true);
+    expect(tm.measuredMask[1][1]).toBe(false);
   });
 
   it("also auto-segments untagged raw CSV samples without explicit stage labels", () => {
@@ -322,5 +369,96 @@ describe("Cascade thermal system identification & Auto-Tune", () => {
     const pid = computeCascadePid(id, "fast_no_overshoot");
     expect(pid.heat.kp).toBeGreaterThan(0.5);
     expect(pid.preheat.kp).toBeGreaterThan(2.0);
+  });
+});
+
+describe("Fan blockage RPM analyzer", () => {
+  function makeSeries(
+    rpmMap: Record<"open" | "eyecup" | "blocked", [number, number, number]>,
+  ): FanSamplePoint[] {
+    const pts: FanSamplePoint[] = [];
+    let t = 1;
+    for (const posture of ["open", "eyecup", "blocked"] as const) {
+      ([1, 2, 3] as const).forEach((level, idx) => {
+        const base = rpmMap[posture][idx];
+        const pct = [30, 35, 40][idx];
+        // Settle points (must be excluded from stats)
+        for (let k = 0; k < 5; k++) {
+          pts.push({
+            time: t,
+            posture,
+            level,
+            fanPct: pct,
+            rpm: base * 0.5,
+            outletC: 25,
+            kettleC: 25,
+            phase: "settle",
+          });
+          t += 0.2;
+        }
+        // Sample points with realistic +-20 RPM jitter
+        for (let k = 0; k < 20; k++) {
+          pts.push({
+            time: t,
+            posture,
+            level,
+            fanPct: pct,
+            rpm: base + ((k % 5) - 2) * 10,
+            outletC: 25,
+            kettleC: 25,
+            phase: "sample",
+          });
+          t += 0.2;
+        }
+      });
+    }
+    return pts;
+  }
+
+  it("identifies centrifugal fan unloading (RPM rises cleanly on blockage) and round-trips CSV", () => {
+    const pts = makeSeries({
+      open: [2100, 2500, 2900],
+      eyecup: [2160, 2580, 2990],
+      blocked: [2550, 3050, 3540],
+    });
+    const report = analyzeFanBlockage(pts);
+    expect(report.direction).toBe("up");
+    expect(report.canUseRpmOnly).toBe(true);
+    expect(report.baselineUsed).toBe("eyecup");
+    expect(report.avgAbsDeltaPct).toBeGreaterThan(15);
+    expect(report.levels.every((l) => l.separated && l.thresholdRpm! > l.eyecup!.meanRpm)).toBe(true);
+    expect(report.firmwareSnippet).toContain("APP_FAN_BLOCK_RPM_RISES          1U");
+
+    const parsed = parseFanBlockageCsv("\uFEFF" + fanBlockageCsv(pts));
+    expect(parsed.length).toBe(pts.length);
+    const reReport = analyzeFanBlockage(parsed);
+    expect(reReport.canUseRpmOnly).toBe(true);
+    expect(reReport.levels[1].blocked?.meanRpm).toBe(3050);
+  });
+
+  it("identifies axial fan loading (RPM drops cleanly on blockage)", () => {
+    const pts = makeSeries({
+      open: [2400, 2800, 3200],
+      eyecup: [2320, 2710, 3100],
+      blocked: [1920, 2240, 2550],
+    });
+    const report = analyzeFanBlockage(pts);
+    expect(report.direction).toBe("down");
+    expect(report.canUseRpmOnly).toBe(true);
+    expect(report.firmwareSnippet).toContain("APP_FAN_BLOCK_RPM_RISES          0U");
+    expect(report.levels[0].thresholdRpm!).toBeLessThan(report.levels[0].eyecup!.meanRpm);
+    expect(report.levels[0].thresholdRpm!).toBeGreaterThan(report.levels[0].blocked!.meanRpm);
+  });
+
+  it("recommends thermal blockage + RPM stall protection when blocked RPM shift is negligible", () => {
+    const pts = makeSeries({
+      open: [2400, 2800, 3200],
+      eyecup: [2410, 2810, 3210],
+      blocked: [2445, 2855, 3260],
+    });
+    const report = analyzeFanBlockage(pts);
+    expect(report.canUseRpmOnly).toBe(false);
+    expect(report.direction).toBe("flat");
+    expect(report.firmwareSnippet).toContain("APP_FAN_STALL_MIN_RPM");
   });
 });

@@ -22,10 +22,17 @@ static bool treatment_sm_interlocks_ok(const telemetry_status_t *status)
 
 static bool treatment_sm_preheat_ready(const telemetry_status_t *status)
 {
+	/* 低温目标（如 35~38°C）按目标 +18°C 提前开雾，避免 25°C 室温下预热硬烧到 60°C 造成初段过冲。 */
+	int16_t pot_ready = APP_HEAT_PREHEAT_POT_READY_DECI_C;
+	int16_t target_pot_ready = (int16_t)status->config.target_temp_deci_c + 180;
+
+	if (target_pot_ready < pot_ready) {
+		pot_ready = target_pot_ready;
+	}
+
 	return (status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
 		APP_HEAT_FULL_POWER_BELOW_DECI_C) ||
-	       (status->sensors.ntc_deci_c[BOARD_NTC_KETTLE] >=
-		APP_HEAT_PREHEAT_POT_READY_DECI_C);
+	       (status->sensors.ntc_deci_c[BOARD_NTC_KETTLE] >= pot_ready);
 }
 
 static treatment_state_t treatment_sm_hot_start_state(const telemetry_status_t *status)

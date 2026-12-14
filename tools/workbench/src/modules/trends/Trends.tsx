@@ -120,7 +120,7 @@ export function Trends({ compact = false }: { compact?: boolean }) {
         revision={history ? history.length : s.revision}
         onExport={history ? undefined : exportCsv}
         onClear={history ? undefined : clearSamples}
-        storageKey="nebulizer/channels-v3"
+        storageKey="nebulizer/channels-v4"
         defaultHidden={["error", "fanError", "heatI", "fanI"]}
       />
     </Panel>

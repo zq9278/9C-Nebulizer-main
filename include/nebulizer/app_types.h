@@ -77,6 +77,11 @@ typedef struct {
 } pid_params_t;
 
 typedef struct {
+	uint16_t eta_permille[3][3];      /* [mist 0..2][air 0..2]: 传热效率 η (‰) */
+	uint16_t power_ff_permille[3][3]; /* [mist 0..2][air 0..2]: 稳态维持功率前馈 (‰) */
+} heat_thermal_map_t;
+
+typedef struct {
 	bool active;
 	air_level_t fan_level;
 	mist_level_t mist_level;

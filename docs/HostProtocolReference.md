@@ -396,20 +396,19 @@ PA5限制：
 
 当前保留的温度故障阈值：
 
-- 出口温度 `>= 48.0°C`：`FAULT_OUTLET1_OVER_TEMP`
+- 双出雾口保护（`PB11` 与 `PB12` 任一通道 `>= 58.0°C`）：`FAULT_OVER_TEMP (8)`
 
-该条件属于故障保护，会进入整机故障流程。PA5达到95.0℃只停热，不进入故障流程；低于95.0℃后按原有控制条件恢复加热。
+该条件属于故障保护，会进入整机故障流程并立即停热/停雾/停风。`PA5`（锅壁加热源）达到 `95.0°C` 只停热不进故障流程，回落到 `93.0°C` 以下恢复加热。
 
 ### 8.9 出口温度风扇 PID
 
-- 反馈值：PB11 Outlet Temp
-- 目标值：治疗配置中的 Outlet Target
-- PID 误差：`PB11 Outlet Temp - Outlet Target`
-- PB11 不高于目标：PID 附加量和积分清零，输出对应档位基础占空比
-- PB11 高于目标：PID 在档位基础占空比上增加 `0..10` 个百分点
-- LOW：`30%..40%`
-- MID：`35%..45%`
-- HIGH：`40%..50%`
+- 反馈值：`PB11` 出口温度
+- 目标值：治疗配置中的 `Outlet Target`
+- PID 误差：`PB11 - Outlet Target - 0.8°C 死区`
+- 仅当出口超温超过死区且加热输出归零时启用增速辅助降温，在档位基础占空比上最多增加 `0..15` 个百分点
+- LOW：`30%..45%`
+- MID：`35%..50%`
+- HIGH：`40%..55%`
 - 冷雾模式不启用温度风扇 PID，仍使用固定档位占空比
 
 ### 8.10 维护模式参数
@@ -428,7 +427,7 @@ PA5限制：
 
 手动写入范围：
 
-- `MANUAL_SET_FAN`: `0..3`
+- `MANUAL_SET_FAN`: `0..4`（`0=关, 1=低30%, 2=中35%, 3=高40%, 4=100%满速散热，仅维护模式可用`）
 - `MANUAL_SET_MIST`: `0..3`
 - `MANUAL_SET_HEAT`: `0..1000 permille`
 
@@ -602,21 +601,21 @@ PA5限制：
 | 1 | `remaining_sec` | `u32 LE` | 秒 | 剩余时间 |
 | 5 | `fault_code` | `u16 LE` | 枚举值 | 系统故障码 |
 | 7 | `heartbeat_ok` | `u8` | bool | 心跳有效 |
-| 8 | `ntc1` | `i16 LE` | `0.1°C` | 出口1 |
-| 10 | `ntc2` | `i16 LE` | `0.1°C` | PB10 预热 PID 温度 |
-| 12 | `ntc3` | `i16 LE` | `0.1°C` | 出口2 |
-| 14 | `ntc4` | `i16 LE` | `0.1°C` | PA5 最高温停热限制温度 |
+| 8 | `ntc1` | `i16 LE` | `0.1°C` | `PB11` 出口温度 1 |
+| 10 | `ntc2` | `i16 LE` | `0.1°C` | `PB10` 锅底温度 |
+| 12 | `ntc3` | `i16 LE` | `0.1°C` | `PB12` 出口保护温度 2 |
+| 14 | `ntc4` | `i16 LE` | `0.1°C` | `PA5` 锅壁温度（加热源 / 串级内环 / 95°C 限温） |
 | 16 | `liquid_present` | `u8` | bool | 液位状态 |
 | 17 | `cover_closed` | `u8` | bool | 盖子状态 |
 | 18 | `gx1832_active` | `u8` | bool | GX1832 输入 |
-| 19 | `fan_rpm` | `u16 LE` | RPM | 风扇转速 |
+| 19 | `fan_rpm` | `u16 LE` | RPM | 4 线风扇 `PA4` 实时测速转速（2 脉冲/转，停转 1s 归零） |
 | 21 | `mist_online` | `u8` | bool | 雾化板在线 |
 | 22 | `mist_running` | `u8` | bool | 雾化板运行 |
 | 23 | `mist_desired_level` | `u8` | 枚举 | 雾化期望档位 |
 | 24 | `mist_actual_level` | `u8` | 枚举 | 雾化实际档位 |
 | 25 | `mist_fault_code` | `u16 LE` | 枚举值 | 雾化板故障码 |
 | 27 | `heat_enabled` | `u8` | bool | 加热输出是否使能 |
-| 28 | `heat_output_delay_us` | `u16 LE` | 微秒 | 当前 triac 延时 |
+| 28 | `heat_output_delay_us` | `u16 LE` | `0.1°C` | 复用上报当前串级干锅目标温度 `pot_target_deci_c` |
 | 30 | `heat_output_permille` | `u16 LE` | permille | 当前加热输出 |
 | 32 | `heat_error_deci_c` | `i16 LE` | `0.1°C` | 目标-测量 |
 | 34 | `heat_measured_temp_deci_c` | `i16 LE` | `0.1°C` | PID 测量温度 |
@@ -730,6 +729,8 @@ PA5限制：
 | `15` | `FAULT_STORAGE_ERROR` |
 | `16` | `FAULT_OUTLET1_OVER_TEMP` |
 | `17` | `FAULT_KETTLE_OVER_TEMP` |
+| `18` | `FAULT_OUTLET_BLOCKED`（出雾口堵塞：PA4 转速飙升 6s 或热力学堵水兜底 20s 触发，已自动停热/停雾/停风；UI 应弹窗提示“请清理出雾口积水/堵塞”并引导清故障恢复） |
+| `19` | `FAULT_FAN_STALL`（风机停转/断线：开风后 PA4 转速 `< 300 RPM` 持续 3s，已自动停机；UI 应弹窗提示“风机异常/停转”） |
 
 雾化板故障码当前重点值：
 

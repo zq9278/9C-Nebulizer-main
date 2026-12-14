@@ -17,5 +17,7 @@ int settings_store_save_preheat_pid_delayed(const pid_params_t *pid);
 int settings_store_load_fan_pid(pid_params_t *pid);
 int settings_store_save_fan_pid(const pid_params_t *pid);
 int settings_store_save_fan_pid_delayed(const pid_params_t *pid);
+int settings_store_load_thermal_map(heat_thermal_map_t *map);
+int settings_store_save_thermal_map_delayed(const heat_thermal_map_t *map);
 
 #endif /* SERVICES_STORAGE_SETTINGS_STORE_H_ */

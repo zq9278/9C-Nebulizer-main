@@ -1121,14 +1121,21 @@ static void app_run_control_phase(void)
 			app_control_report_heat_fault(heat_fault);
 			break;
 		}
-		if ((status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
-		     APP_HEAT_FULL_POWER_BELOW_DECI_C) ||
-		    (status.sensors.ntc_deci_c[BOARD_NTC_KETTLE] >=
-		     APP_HEAT_PREHEAT_POT_READY_DECI_C)) {
-			if (!preheat_ready_pending) {
-				app_event_t evt = { .type = APP_EVT_PREHEAT_READY };
-				if (app_event_submit(&evt) == 0) {
-					preheat_ready_pending = true;
+		{
+			int16_t pot_ready = APP_HEAT_PREHEAT_POT_READY_DECI_C;
+			int16_t target_pot_ready = (int16_t)status.config.target_temp_deci_c + 180;
+
+			if (target_pot_ready < pot_ready) {
+				pot_ready = target_pot_ready;
+			}
+			if ((status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] >=
+			     APP_HEAT_FULL_POWER_BELOW_DECI_C) ||
+			    (status.sensors.ntc_deci_c[BOARD_NTC_KETTLE] >= pot_ready)) {
+				if (!preheat_ready_pending) {
+					app_event_t evt = { .type = APP_EVT_PREHEAT_READY };
+					if (app_event_submit(&evt) == 0) {
+						preheat_ready_pending = true;
+					}
 				}
 			}
 		}
@@ -1147,6 +1154,12 @@ static void app_run_control_phase(void)
 		/* 先算热控再算风机，使风机解耦逻辑拿到本周期真实的加热输出状态。 */
 		fan_control_step(&status);
 		app_control_sync_diag();
+		{
+			heat_thermal_map_t learned_map;
+			if (heat_control_take_thermal_map_dirty(&learned_map)) {
+				(void)settings_store_save_thermal_map_delayed(&learned_map);
+			}
+		}
 		app_control_tick_countdown(delta_ms, &subsec_ms, &treatment_done_pending);
 		break;
 

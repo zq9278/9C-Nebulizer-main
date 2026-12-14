@@ -59,11 +59,22 @@ type RunStage =
   | "load_low"
   | "load_mid"
   | "load_high"
+  | "load_m1a1"
+  | "load_m1a3"
+  | "load_m3a1"
+  | "load_m3a3"
   | "done"
   | "aborted";
 
 interface LoadStepDef {
-  stage: "load_low" | "load_mid" | "load_high";
+  stage:
+    | "load_low"
+    | "load_mid"
+    | "load_high"
+    | "load_m1a1"
+    | "load_m1a3"
+    | "load_m3a1"
+    | "load_m3a3";
   label: string;
   mist: number;
   air: number;
@@ -78,6 +89,10 @@ const STAGE_LABELS: Record<RunStage, string> = {
   load_low: "3/3 气道稳态采样 · 低雾/低风",
   load_mid: "3/3 气道稳态采样 · 中雾/中风",
   load_high: "3/3 气道稳态采样 · 高雾/高风",
+  load_m3a1: "3/3 四角标定 (1/4) · 高雾/低风",
+  load_m3a3: "3/3 四角标定 (2/4) · 高雾/高风",
+  load_m1a1: "3/3 四角标定 (3/4) · 低雾/低风",
+  load_m1a3: "3/3 四角标定 (4/4) · 低雾/高风",
   done: "辨识完成",
   aborted: "已中止",
 };
@@ -121,6 +136,8 @@ function snapshotToPoint(
     target: r.heat_target / 10,
     heat: r.heat_output / 10,
     fan: r.fan_output,
+    fanRpm: r.fan_rpm ?? 0,
+    heatI: r.heat_integral / 10000,
     mistLevel: mistLevel ?? snap.config.mist_level,
     airLevel: airLevel ?? snap.config.air_level,
     stage,
@@ -146,8 +163,9 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
   const [potTargetC, setPotTargetC] = useState(65);
   const [coolSec, setCoolSec] = useState(45);
   const [targetC, setTargetC] = useState(42);
-  const [dwellSec, setDwellSec] = useState(240);
-  const [levelPreset, setLevelPreset] = useState<"full3" | "quick2">("quick2");
+  const [dwellSec, setDwellSec] = useState(210);
+  const [levelPreset, setLevelPreset] = useState<"corners4" | "full3" | "quick2">("corners4");
+  const [skipPotStep, setSkipPotStep] = useState(false);
 
   // Runner state
   const [stage, setStage] = useState<RunStage>("idle");
@@ -254,16 +272,23 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
     }
 
     const loadSteps: LoadStepDef[] =
-      levelPreset === "full3"
+      levelPreset === "corners4"
         ? [
-            { stage: "load_low", label: "低雾/低风", mist: 1, air: 1 },
-            { stage: "load_mid", label: "中雾/中风", mist: 2, air: 2 },
-            { stage: "load_high", label: "高雾/高风", mist: 3, air: 3 },
+            { stage: "load_m3a1", label: "高雾/低风", mist: 3, air: 1 },
+            { stage: "load_m3a3", label: "高雾/高风", mist: 3, air: 3 },
+            { stage: "load_m1a1", label: "低雾/低风", mist: 1, air: 1 },
+            { stage: "load_m1a3", label: "低雾/高风", mist: 1, air: 3 },
           ]
-        : [
-            { stage: "load_mid", label: "中雾/中风", mist: 2, air: 2 },
-            { stage: "load_high", label: "高雾/高风", mist: 3, air: 3 },
-          ];
+        : levelPreset === "full3"
+          ? [
+              { stage: "load_low", label: "低雾/低风", mist: 1, air: 1 },
+              { stage: "load_mid", label: "中雾/中风", mist: 2, air: 2 },
+              { stage: "load_high", label: "高雾/高风", mist: 3, air: 3 },
+            ]
+          : [
+              { stage: "load_mid", label: "中雾/中风", mist: 2, air: 2 },
+              { stage: "load_high", label: "高雾/高风", mist: 3, air: 3 },
+            ];
 
     const now = performance.now();
     runnerRef.current = {
@@ -282,31 +307,60 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
     setStageElapsedSec(0);
     setCapturedCount(0);
     setIdResult(null);
-    setStatusNote("正在准备设备并进入维护模式干锅阶跃测试...");
-    log("开始一键热控自动辨识");
+    setStatusNote(
+      skipPotStep
+        ? "跳过干锅阶跃，直接启动 9 格热雾四角标定..."
+        : "正在准备设备并进入维护模式干锅阶跃测试...",
+    );
+    log(
+      skipPotStep
+        ? "开始快速 4 角全 9 格前馈自动标定（跳过干锅阶跃）"
+        : "开始一键热控自动辨识",
+    );
 
     try {
-      // Ensure clean idle before entering maintenance
+      // Ensure clean idle before starting
       if (snap.runtime.state !== 2 && snap.runtime.state !== 7) {
         await batch([cmd(0x15, [0]), cmd(0x23)]);
       }
       if (snap.maintenance.active) {
         await batch([cmd(0x2c)]);
       }
-      await batch([
-        cmd(0x2b),
-        cmd(0x2d, [0]),
-        cmd(0x2e, [0]),
-        cmd(0x2f, u16(Math.round(stepPowerPct * 10))),
-      ]);
-      const t0 = performance.now();
-      runnerRef.current.stage = "pot_heat";
-      runnerRef.current.stageStartMs = t0;
-      runnerRef.current.inFlight = false;
-      setStage("pot_heat");
-      setStatusNote(
-        `维护模式无风加热 ${stepPowerPct}%，等待 PA5 升至 ${potTargetC}°C...`,
-      );
+      if (skipPotStep) {
+        const first = loadSteps[0];
+        await batch([
+          cmd(0x15, [0]),
+          cmd(0x10, [0]),
+          cmd(0x11, u16(Math.round(targetC * 10))),
+          cmd(0x12, u16(30)),
+          cmd(0x13, [first.air]),
+          cmd(0x14, [first.mist]),
+          cmd(0x20),
+        ]);
+        const t0 = performance.now();
+        runnerRef.current.stage = "load_preheat";
+        runnerRef.current.stageStartMs = t0;
+        runnerRef.current.inFlight = false;
+        setStage("load_preheat");
+        setStatusNote(
+          `已跳过干锅阶跃，直接启动热雾 ${targetC.toFixed(1)}°C（${first.label}），等待进入正式控温...`,
+        );
+      } else {
+        await batch([
+          cmd(0x2b),
+          cmd(0x2d, [0]),
+          cmd(0x2e, [0]),
+          cmd(0x2f, u16(Math.round(stepPowerPct * 10))),
+        ]);
+        const t0 = performance.now();
+        runnerRef.current.stage = "pot_heat";
+        runnerRef.current.stageStartMs = t0;
+        runnerRef.current.inFlight = false;
+        setStage("pot_heat");
+        setStatusNote(
+          `维护模式无风加热 ${stepPowerPct}%，等待 PA5 升至 ${potTargetC}°C...`,
+        );
+      }
     } catch (e) {
       runnerRef.current.inFlight = false;
       await safeStopDevice(`启动失败：${errorMessage(e)}`, true);
@@ -419,7 +473,7 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
           cmd(0x15, [0]),
           cmd(0x10, [0]),
           cmd(0x11, u16(Math.round(targetC * 10))),
-          cmd(0x12, u16(20)),
+          cmd(0x12, u16(30)),
           cmd(0x13, [first.air]),
           cmd(0x14, [first.mist]),
           cmd(0x20),
@@ -460,9 +514,7 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
       }
 
       if (
-        (r.stage === "load_low" ||
-          r.stage === "load_mid" ||
-          r.stage === "load_high") &&
+        r.stage.startsWith("load_") &&
         (inStageSec >= dwellSec ||
           (inStageSec >= 45 && isStageSettled(r.points, r.stage, 20, 0.3, 0.8)))
       ) {
@@ -563,9 +615,10 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
             potTarget: p.potTarget ?? 0,
             heat: p.heat,
             fan: p.fan,
+            fanRpm: p.fanRpm ?? 0,
             error: p.target - p.outlet,
             fanError: 0,
-            heatI: 0,
+            heatI: p.heatI ?? 0,
             fanI: 0,
           },
         });
@@ -643,8 +696,10 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
     }
   }
 
+  const loadCount =
+    levelPreset === "corners4" ? 4 : levelPreset === "full3" ? 3 : 2;
   const estimatedTotalSec =
-    80 + coolSec + 35 + (levelPreset === "full3" ? 3 : 2) * Math.min(dwellSec, 150);
+    (skipPotStep ? 0 : 80 + coolSec) + 35 + loadCount * Math.min(dwellSec, 130);
   const progressPct =
     stage === "done"
       ? 100
@@ -726,8 +781,16 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
           <summary>
             <span>高级辨识参数</span>
             <small>
-              默认：{stepPowerPct}% 升至 {potTargetC}°C · 冷却 {coolSec}s ·{" "}
-              {levelPreset === "quick2" ? "两档(中/高)" : "三档(低/中/高)"} 自动判稳
+              默认：
+              {skipPotStep
+                ? "跳过干锅阶跃 · "
+                : `${stepPowerPct}% 升至 ${potTargetC}°C · 冷却 ${coolSec}s · `}
+              {levelPreset === "corners4"
+                ? "4 角双线性全 9 格"
+                : levelPreset === "quick2"
+                  ? "两档(中/高)"
+                  : "三档(低/中/高)"}{" "}
+              自动判稳
             </small>
           </summary>
           <div className="form-grid autotune-form">
@@ -786,11 +849,26 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
                 disabled={running}
                 value={levelPreset}
                 onChange={(e) =>
-                  setLevelPreset(e.target.value as "full3" | "quick2")
+                  setLevelPreset(
+                    e.target.value as "corners4" | "full3" | "quick2",
+                  )
                 }
               >
-                <option value="quick2">两档快速（中 / 高 · 推荐）</option>
-                <option value="full3">三档完整（低 / 中 / 高）</option>
+                <option value="corners4">
+                  4 角双线性拟合全 9 格（高低→高高→低低→低高 · 推荐）
+                </option>
+                <option value="full3">三档对角（低/中/高）</option>
+                <option value="quick2">两档快速（中/高）</option>
+              </select>
+            </Field>
+            <Field label="干锅阶跃段" hint="已标定过内环锅体模型时可跳过，直接省 3 分钟">
+              <select
+                disabled={running}
+                value={skipPotStep ? "skip" : "full"}
+                onChange={(e) => setSkipPotStep(e.target.value === "skip")}
+              >
+                <option value="full">完整辨识（干锅阶跃 + 热雾负载）</option>
+                <option value="skip">跳过干锅阶跃（仅标定 9 格效率与功率表）</option>
               </select>
             </Field>
           </div>
@@ -961,6 +1039,73 @@ export function AutoTune({ visible = true }: { visible?: boolean }) {
               {copied ? "已复制 C 宏" : "复制 app_config.h 宏"}
             </button>
           </div>
+
+          {idResult.thermalMap && (
+            <div className="thermal-map-section">
+              <div className="thermal-map-head">
+                <strong>
+                  3×3 全 9 模式物理传热效率与功率前馈表（按室温 {idResult.thermalMap.ambientC}°C 预测 42°C 平衡锅壁温）
+                </strong>
+                <Badge
+                  tone={
+                    idResult.thermalMap.fitMode === "bilinear4"
+                      ? "green"
+                      : "neutral"
+                  }
+                >
+                  {idResult.thermalMap.fitMode === "bilinear4"
+                    ? "4 角双线性精确拟合"
+                    : idResult.thermalMap.fitMode === "planar"
+                      ? "3 点平面拟合"
+                      : "对角推算"}
+                </Badge>
+              </div>
+              <div className="autotune-table-wrap">
+                <table className="autotune-table thermal-map-table">
+                  <thead>
+                    <tr>
+                      <th>雾量 \ 风量</th>
+                      <th>低风 (30%)</th>
+                      <th>中风 (35%)</th>
+                      <th>高风 (40%)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {["低雾", "中雾", "高雾"].map((mistLabel, m) => (
+                      <tr key={mistLabel}>
+                        <td>
+                          <strong>{mistLabel}</strong>
+                        </td>
+                        {[0, 1, 2].map((a) => {
+                          const tm = idResult.thermalMap!;
+                          const measured = tm.measuredMask[m][a];
+                          return (
+                            <td
+                              key={a}
+                              className={measured ? "thermal-cell-measured" : ""}
+                            >
+                              <div className="thermal-cell">
+                                <strong>
+                                  η = {(tm.etaPermille[m][a] / 1000).toFixed(3)}
+                                </strong>
+                                <span>
+                                  42°C 锅壁 {tm.potFor42C[m][a].toFixed(1)}°C · 维持{" "}
+                                  {(tm.powerFfPermille[m][a] / 10).toFixed(1)}%
+                                </span>
+                                <small>
+                                  {measured ? "实测角点" : "双线性拟合"}
+                                </small>
+                              </div>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {idResult.operatingPoints.length > 0 && (
             <div className="autotune-table-wrap" style={{ marginTop: 16 }}>

@@ -108,6 +108,8 @@ export const faults = [
   "存储故障",
   "出口过温",
   "锅体过温",
+  "出雾口堵塞",
+  "风机停转/断线",
 ];
 export function faultLabel(code: number): string {
   return faults[code] ?? `故障 ${code}`;
@@ -151,6 +153,7 @@ export const channels: Channel[] = [
   { id: "potTarget", label: "PA5 · 锅壁目标", unit: "°C", color: "#d95f02" },
   { id: "heat", label: "加热输出", unit: "%", color: "#e1af32" },
   { id: "fan", label: "风机输出", unit: "%", color: "#48a58e" },
+  { id: "fanRpm", label: "PA4 · 风机转速", unit: "RPM", color: "#0f9d58" },
   { id: "error", label: "出口误差", unit: "°C", color: "#8292a7" },
   { id: "fanError", label: "风机误差", unit: "°C", color: "#7187cb" },
   { id: "heatI", label: "外环锅温积分", unit: "°C", color: "#bb7c69" },
@@ -169,6 +172,7 @@ export function toSample(s: Snapshot): Sample {
       potTarget: (r.pot_target ?? 0) / 10,
       heat: r.heat_output / 10,
       fan: r.fan_output,
+      fanRpm: r.fan_rpm ?? 0,
       error: r.heat_error / 10,
       fanError: r.fan_error / 10,
       heatI: r.heat_integral / 10000,
@@ -192,17 +196,17 @@ export const defaultParams: Params = {
   air_level: 2,
   mist_level: 2,
   keep_warm_enabled: false,
-  kp: 2.5,
-  ki: 0.12,
-  kd: 3.5,
+  kp: 1.6,
+  ki: 0.06,
+  kd: 5,
   i_limit_permille: 180,
   fan_kp: 4,
   fan_ki: 0,
   fan_kd: 0,
   fan_i_limit_permille: 50,
-  preheat_kp: 8,
-  preheat_ki: 0.15,
-  preheat_kd: 0,
+  preheat_kp: 2.4,
+  preheat_ki: 0.045,
+  preheat_kd: 5,
   preheat_i_limit_permille: 350,
 };
 export const pidGroups = [

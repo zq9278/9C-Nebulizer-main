@@ -102,6 +102,39 @@
 /* 风扇高档占空比，单位百分比。 */
 #define FAN_LEVEL_HIGH_PERCENT                  40U
 
+/* 4 线风扇 FG 测速（PA4 下降沿中断）：标准风扇每转 2 脉冲，500us 抗干扰消抖，500ms 刷新 RPM，1s 无脉冲归零。 */
+#define APP_FAN_TACH_PULSES_PER_REV             2U
+#define APP_FAN_TACH_MIN_PERIOD_US              500U
+#define APP_FAN_RPM_WINDOW_MS                   500U
+#define APP_FAN_RPM_STALE_MS                    1000U
+
+/* 4 线风扇 PA4 停转/断线保护与出雾口堵口检测（基于实机三姿态三档标定数据）：
+ * - 空吹 30%/35%/40% = 3221 / 3706 / 4148 RPM；
+ * - 贴眼 30%/35%/40% = 3307 / 3816 / 4275 RPM；
+ * - 堵死 30%/35%/40% = 3593 / 4189 / 4721 RPM（相对贴眼 +8.6%~+10.4%，稳态抖动 ≤ ±4 RPM）；
+ * - 阈值设在「贴眼 → 堵死」间隙约 65% 处，按实时 fan_output% 线性插值，并屏蔽起转/降档过渡 5 秒防误报。 */
+#define APP_FAN_STARTUP_GRACE_MS                3000U
+#define APP_FAN_STALL_MIN_RPM                   300U
+#define APP_FAN_STALL_DEBOUNCE_MS               3000U
+
+#define APP_FAN_BLOCK_DETECT_ENABLED            1U
+#define APP_FAN_BLOCK_LOW_THR_RPM               3495U
+#define APP_FAN_BLOCK_MID_THR_RPM               4058U
+#define APP_FAN_BLOCK_HIGH_THR_RPM              4565U
+#define APP_FAN_BLOCK_BOOST_SLOPE_RPM_PER_PCT   102U
+#define APP_FAN_BLOCK_MAX_PWM_PCT               55U
+#define APP_FAN_BLOCK_STEP_BLANK_MS             5000U
+#define APP_FAN_BLOCK_RPM_DEBOUNCE_MS           6000U
+
+/* 热力学堵水兜底判据（防半堵/水膜/风扇老化漏报；全实测正常曲线 0 误报，真实积水提前 45 秒检出）。 */
+#define APP_THERMAL_BLOCK_MIN_HOT_MS            60000U
+#define APP_THERMAL_BLOCK_MIN_POT_DECI_C        780
+#define APP_THERMAL_BLOCK_MIN_DIFF_DECI_C       520
+#define APP_THERMAL_BLOCK_MIN_ERR_DECI_C        80
+#define APP_THERMAL_BLOCK_MAX_RISE_20S_DECI_C   18
+#define APP_THERMAL_BLOCK_MAX_ETA_PERMILLE      220
+#define APP_THERMAL_BLOCK_DEBOUNCE_MS           20000U
+
 /* PB11 出口温度风扇 PID 周期；风扇只在档位基础值上向上调节。 */
 #define APP_FAN_PID_PERIOD_MS                   1000U
 
@@ -173,13 +206,66 @@
 #define APP_HEAT_PREHEAT_PID_KD_DEFAULT_MILLI   APP_HEAT_INNER_PID_KD_DEFAULT_MILLI
 #define APP_HEAT_PREHEAT_PID_I_LIMIT_DEFAULT    APP_HEAT_INNER_PID_I_LIMIT_DEFAULT
 
-/* 室温自适应物理锅温前馈（按贴眼真实工况实测传热效率 η_eye ≈ 0.415 标定，防贴眼烫伤）：
- *   pot_ff = T_amb + (target - T_amb) / 0.415 + 雾量微调 + 风量微调
- * 贴眼直落目标不超温；空吹时由 10s 停滞门控外环积分自动平滑补足锅温。 */
+/* 室温自适应 3×3 物理传热效率矩阵 η[mist][air] (‰) 与维持功率前馈矩阵 P_ff[mist][air] (‰)：
+ *   pot_ff = T_amb + (target - T_amb) / η[mist][air]
+ * - 索引 [0=低, 1=中, 2=高]，完整覆盖全部 9 种（雾量 × 风量）组合（含非对角线极端档位）；
+ * - 中心基准锚定于实机贴眼辨识（中雾/中风 η=416‰，稳态维持功率 65‰）；
+ * - 固件在正常稳态运行 30s 后会自动在线平滑微调对应单元格并持久化至 EEPROM（0x40..0x6F）；
+ * - 可通过上位机「热控自动整定 -> 4 角全 9 格双线性标定」一次性测出精确 3×3 矩阵并直接替换下表。 */
 #define APP_HEAT_AMBIENT_DEFAULT_DECI_C         240
 #define APP_HEAT_AMBIENT_MIN_DECI_C             100
 #define APP_HEAT_AMBIENT_MAX_DECI_C             320
-#define APP_HEAT_TRANSFER_ETA_PERMILLE          416
+#define APP_HEAT_TRANSFER_ETA_PERMILLE          395
+#define APP_HEAT_ETA_REF_PERMILLE               395U
+#define APP_HEAT_ETA_MIN_PERMILLE               250U
+#define APP_HEAT_ETA_MAX_PERMILLE               620U
+#define APP_HEAT_POWER_FF_MIN_PERMILLE           20U
+#define APP_HEAT_POWER_FF_MAX_PERMILLE          250U
+
+/* [mist][air]: 行 = 低雾 / 中雾 / 高雾，列 = 低风 / 中风 / 高风
+ * 基于实机 4 角辨识（nebulizer_autotune12143.csv，RMSE 0.03~0.20°C）固化：
+ * - 水雾是气道传热主力：雾量每升 1 档，传热效率 η 上升 ~+16‰（所需锅温更低）；
+ * - 风量增大缩短锅内滞留时间：风量每升 1 档，η 下降 ~-9‰（所需锅温略高、维持功率增大）。 */
+#define APP_HEAT_ETA_MAP_DEFAULT_INIT { \
+	{ 388U, 379U, 370U }, /* 低雾: 低风 / 中风 / 高风 */ \
+	{ 404U, 395U, 386U }, /* 中雾: 低风 / 中风 / 高风 */ \
+	{ 420U, 411U, 402U }, /* 高雾: 低风 / 中风 / 高风 */ \
+}
+
+#define APP_HEAT_POWER_FF_MAP_DEFAULT_INIT { \
+	{ 48U,  58U,  68U },  /* 低雾: 低风 / 中风 / 高风 */ \
+	{ 50U,  60U,  72U },  /* 中雾: 低风 / 中风 / 高风 */ \
+	{ 52U,  64U,  76U },  /* 高雾: 低风 / 中风 / 高风 */ \
+}
+
+/* 外环增益调度范围（按 η_ref / η[m][a] 自动缩放外环 Kp/Ki，保证 9 格响应阻尼一致）。 */
+#define APP_HEAT_GAIN_SCHED_MIN_PERMILLE        750U
+#define APP_HEAT_GAIN_SCHED_MAX_PERMILLE        1350U
+
+/* 固件在线稳态自学习参数（仅在无饱和、无故障、连续 30s 紧锁目标 ±0.3C 且温漂极小时平滑更新）。 */
+#define APP_HEAT_LEARN_ENABLED                  1U
+#define APP_HEAT_LEARN_HOLD_MS                  30000U
+#define APP_HEAT_LEARN_COOLDOWN_MS              60000U
+#define APP_HEAT_LEARN_ERR_BAND_DECI_C          3
+#define APP_HEAT_LEARN_OUTLET_DRIFT_DECI_C      3
+#define APP_HEAT_LEARN_POT_DRIFT_DECI_C         6
+#define APP_HEAT_LEARN_MIN_POT_ABOVE_AMB_DECI_C 180
+#define APP_HEAT_LEARN_ALPHA_PERMILLE           250U
+#define APP_HEAT_LEARN_SAVE_DELTA_ETA           8U
+#define APP_HEAT_LEARN_SAVE_DELTA_POWER         8U
+
+/* 热机连续使用短期姿态适应（不写 EEPROM，5 分钟内热机重启或切目标温度时无缝沿用当前贴眼效率）。 */
+#define APP_HEAT_POSTURE_HOLD_MS                10000U
+#define APP_HEAT_POSTURE_MEMORY_TTL_MS          300000U
+#define APP_HEAT_POSTURE_COLD_RESET_DECI_C      450
+#define APP_HEAT_POSTURE_SCALE_MIN_PERMILLE     780U
+#define APP_HEAT_POSTURE_SCALE_MAX_PERMILLE     1250U
+#define APP_HEAT_POSTURE_ALPHA_PERMILLE         150U
+
+/* 串级内环跟随抗饱和带（0.1C）：PA5 落后目标锅温超过 2.0C 时冻结外环正积分，防热机重启开局狂积风。 */
+#define APP_HEAT_INNER_LAG_BAND_DECI_C          20
+
+/* 兼容旧宏（供单档参考） */
 #define APP_HEAT_FF_POT_MIST_LOW_DECI_C         (-20)
 #define APP_HEAT_FF_POT_MIST_MID_DECI_C           0
 #define APP_HEAT_FF_POT_MIST_HIGH_DECI_C         15
@@ -191,8 +277,7 @@
 #define APP_HEAT_POT_TARGET_MIN_OFFSET_DECI_C    30
 #define APP_HEAT_POT_TARGET_MAX_DECI_C          920
 
-/* 实测稳态维持功率前馈（贴眼 77C 稳态约 6.5%~7.6%，留给内环正积分微调）：
- * LOW/LOW = 50‰ (5.0%)，MID/MID = 65‰ (6.5%)，HIGH/HIGH = 80‰ (8.0%)。 */
+/* 实测稳态维持功率前馈参考宏（已由上方 3×3 矩阵取代，保留供兼容参照）。 */
 #define APP_HEAT_FF_POWER_BASE_PERMILLE          25U
 #define APP_HEAT_FF_POWER_MIST_LOW_PERMILLE      15U
 #define APP_HEAT_FF_POWER_MIST_MID_PERMILLE      25U
@@ -228,13 +313,13 @@
  * - 预测刹车带：PB11 逼近目标（误差 < 10.0C）且仍在升温时，上升沿微分刹车增强至 3 倍；
  * - 动态快升功率包络：误差 >= 4.0C 允许 600‰，4.0C..1.5C 线性收窄，<= 1.5C 回归稳态上限 200‰。 */
 #define APP_HEAT_OUTER_I_SEPARATION_DECI_C      20
-#define APP_HEAT_OUTER_P_BOOST_MAX_DECI_C       10
+#define APP_HEAT_OUTER_P_BOOST_MAX_DECI_C       15
 #define APP_HEAT_EARLY_BOOST_HIGH_ERR_DECI_C    130
 #define APP_HEAT_EARLY_BOOST_LOW_ERR_DECI_C     65
-#define APP_HEAT_EARLY_BOOST_MAX_DECI_C         100
+#define APP_HEAT_EARLY_BOOST_MAX_DECI_C         75
 #define APP_HEAT_BRAKE_BAND_DECI_C              100
 #define APP_HEAT_FAST_RISE_START_ERR_DECI_C     15
-#define APP_HEAT_FAST_RISE_FULL_ERR_DECI_C      40
+#define APP_HEAT_FAST_RISE_FULL_ERR_DECI_C      80
 #define APP_HEAT_FAST_RISE_MAX_PERMILLE         600U
 
 /* PA5 干锅限温；达到 95.0C 停热（不报故障），回落到 93.0C 以下恢复加热，防止临界抖动。 */

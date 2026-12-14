@@ -13,6 +13,7 @@ void app_context_get_status(telemetry_status_t *s) { *s = current; }
 void app_context_set_fault(fault_code_t f) { current.fault = f; }
 bool app_context_heartbeat_alive(uint32_t ms) { (void)ms; return heartbeat; }
 int heat_control_stop(void) { ++stops; return 0; }
+void heat_control_reset_posture(void) {}
 int fan_control_stop(void) { return 0; }
 int mist_service_request_stop(void) { return 0; }
 void platform_log(const char *level, const char *format, ...) { (void)level; (void)format; }
@@ -188,6 +189,150 @@ static void test_keep_warm_and_done_safety_fixes(void)
     assert(safety_service_poll().fault == FAULT_MIST_BOARD_OFFLINE);
 }
 
+static void test_fan_stall_and_rpm_blockage_protection(void)
+{
+    /* 1. PA4 fan stall protection: 3s startup grace + 3s debounce. */
+    reset();
+    current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
+    current.sensors.fan_rpm = 0;
+    for (uint32_t t = 0; t < APP_FAN_STARTUP_GRACE_MS + APP_FAN_STALL_DEBOUNCE_MS; t += 100) {
+        test_runtime_ms = t;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    test_runtime_ms = APP_FAN_STARTUP_GRACE_MS + APP_FAN_STALL_DEBOUNCE_MS;
+    assert(safety_service_poll().fault == FAULT_FAN_STALL);
+    assert(stops > 0);
+
+    /* 2. Eye-cup normal RPM across LOW/MID/HIGH never false-alarms. */
+    reset();
+    const uint8_t pwms[3] = { FAN_LEVEL_LOW_PERCENT, FAN_LEVEL_MID_PERCENT, FAN_LEVEL_HIGH_PERCENT };
+    const uint16_t eye_rpms[3] = { 3310U, 3817U, 4275U };
+    uint32_t t = 0;
+    for (int i = 0; i < 3; ++i) {
+        current.fan_diag.output_percent = pwms[i];
+        current.sensors.fan_rpm = eye_rpms[i];
+        for (int k = 0; k < 200; ++k) {
+            test_runtime_ms = t;
+            assert(safety_service_poll().fault == FAULT_NONE);
+            t += 100;
+        }
+    }
+
+    /* 3. Blocked RPM at MID (4189 >= 4058) triggers FAULT_OUTLET_BLOCKED after 5s startup blank + 6s debounce. */
+    reset();
+    current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
+    current.sensors.fan_rpm = 4189U;
+    for (uint32_t ms = 0; ms < APP_FAN_BLOCK_STEP_BLANK_MS + APP_FAN_BLOCK_RPM_DEBOUNCE_MS; ms += 100) {
+        test_runtime_ms = ms;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    test_runtime_ms = APP_FAN_BLOCK_STEP_BLANK_MS + APP_FAN_BLOCK_RPM_DEBOUNCE_MS;
+    assert(safety_service_poll().fault == FAULT_OUTLET_BLOCKED);
+    assert(stops > 0);
+
+    /* 4. Downshift coast-down (40% -> 35%) is blanked for 5s and does not false-alarm. */
+    reset();
+    current.fan_diag.output_percent = FAN_LEVEL_HIGH_PERCENT;
+    current.sensors.fan_rpm = 4275U;
+    for (uint32_t ms = 0; ms <= 8000; ms += 100) {
+        test_runtime_ms = ms;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
+    for (uint32_t dt = 0; dt < 4500; dt += 100) {
+        test_runtime_ms = 8100 + dt;
+        current.sensors.fan_rpm = 4150U; /* Still coasting above MID threshold 4058 */
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    current.sensors.fan_rpm = 3816U; /* Settled at MID eye-cup RPM */
+    for (uint32_t dt = 4500; dt <= 15000; dt += 100) {
+        test_runtime_ms = 8100 + dt;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+
+    /* 5. Dynamic fan_boost interpolation (45% -> threshold 5075 RPM). */
+    reset();
+    current.fan_diag.output_percent = 45U;
+    current.sensors.fan_rpm = 4800U;
+    for (uint32_t ms = 0; ms <= 15000; ms += 100) {
+        test_runtime_ms = ms;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    current.sensors.fan_rpm = 5150U;
+    for (uint32_t dt = 100; dt < APP_FAN_BLOCK_RPM_DEBOUNCE_MS; dt += 100) {
+        test_runtime_ms = 15000 + dt;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    test_runtime_ms = 15000 + APP_FAN_BLOCK_RPM_DEBOUNCE_MS + 100;
+    assert(safety_service_poll().fault == FAULT_OUTLET_BLOCKED);
+
+    /* 6. Maintenance mode bypasses stall/blockage so guided RPM calibration can run uninterrupted. */
+    reset();
+    current.maintenance.active = true;
+    current.fan_diag.output_percent = FAN_LEVEL_HIGH_PERCENT;
+    current.sensors.fan_rpm = 4721U;
+    for (uint32_t ms = 0; ms <= 20000; ms += 200) {
+        test_runtime_ms = ms;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+}
+
+static void test_thermal_backup_water_blockage(void)
+{
+    /* 1. Cold ambient capture -> stagnant PB11 + hot PA5 triggers backup FAULT_OUTLET_BLOCKED even with normal RPM. */
+    reset();
+    current.state = TREATMENT_STATE_READY;
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = 220;
+    current.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = 230;
+    test_runtime_ms = 0;
+    assert(safety_service_poll().fault == FAULT_NONE);
+
+    current.state = TREATMENT_STATE_RUNNING_HOT;
+    current.config.target_temp_deci_c = 420;
+    current.config.air_level = AIR_LEVEL_MID;
+    current.config.mist_level = MIST_LEVEL_UI_MID;
+    current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
+    current.sensors.fan_rpm = 3810U; /* Normal eye-cup RPM so RPM detector does not fire */
+    current.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = 898;
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = 238;
+
+    fault_code_t got = FAULT_NONE;
+    uint32_t trig_ms = 0;
+    for (uint32_t ms = 1000; ms <= 100000; ms += 1000) {
+        test_runtime_ms = ms;
+        struct safety_result r = safety_service_poll();
+        if (r.fault != FAULT_NONE) {
+            got = r.fault;
+            trig_ms = ms;
+            break;
+        }
+    }
+    assert(got == FAULT_OUTLET_BLOCKED);
+    assert(trig_ms >= APP_THERMAL_BLOCK_MIN_HOT_MS + APP_THERMAL_BLOCK_DEBOUNCE_MS);
+    assert(trig_ms <= APP_THERMAL_BLOCK_MIN_HOT_MS + APP_THERMAL_BLOCK_DEBOUNCE_MS + 2000U);
+
+    /* 2. Normal winter heating where PB11 rises steadily (+3.0C / 20s) must never trigger backup blockage. */
+    reset();
+    current.state = TREATMENT_STATE_READY;
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = 160;
+    current.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = 170;
+    test_runtime_ms = 0;
+    assert(safety_service_poll().fault == FAULT_NONE);
+
+    current.state = TREATMENT_STATE_RUNNING_HOT;
+    current.config.target_temp_deci_c = 420;
+    current.config.air_level = AIR_LEVEL_MID;
+    current.config.mist_level = MIST_LEVEL_UI_MID;
+    current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
+    current.sensors.fan_rpm = 3710U;
+    current.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = 840;
+    for (uint32_t s = 1; s <= 150; ++s) {
+        test_runtime_ms = s * 1000U;
+        current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = (int16_t)(160 + (s * 260) / 150);
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+}
+
 int main(void)
 {
     test_qualified_water_pauses_and_resumes();
@@ -195,6 +340,8 @@ int main(void)
     test_cover_and_low_water_together();
     test_cover_alone_requires_manual_resume();
     test_keep_warm_and_done_safety_fixes();
-    puts("test_safety_recovery: PASS (refill auto-resume, cover manual-resume, debounce, DONE/KEEP_WARM interlocks)");
+    test_fan_stall_and_rpm_blockage_protection();
+    test_thermal_backup_water_blockage();
+    puts("test_safety_recovery: PASS (refill auto-resume, cover manual-resume, debounce, fan stall, RPM & thermal blockage)");
     return 0;
 }

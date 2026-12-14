@@ -15,6 +15,8 @@ export interface AutoTunePoint {
   target: number; // outlet target °C
   heat: number; // heater duty % (0..100)
   fan: number; // fan output % (0..100)
+  fanRpm?: number; // PA4 fan tachometer RPM
+  heatI?: number; // outer pot integral °C
   mistLevel?: number; // 0..3 when captured online
   airLevel?: number; // 0..3 when captured online
   stage?: string; // e.g. "pot_heat" | "pot_cool" | "load_low" | "load_mid" | "load_high"
@@ -76,6 +78,17 @@ export interface FeedforwardRecommendation {
   powerHeadroomWarning: boolean;
 }
 
+export interface ThermalMap3x3 {
+  etaPermille: number[][]; // [mist 0..2][air 0..2]
+  powerFfPermille: number[][]; // [mist 0..2][air 0..2], conservative 85% holding power
+  potFor42C: number[][]; // [mist 0..2][air 0..2], predicted PA5 °C for 42°C @ ambientC
+  measuredMask: boolean[][]; // true if cell was directly sampled
+  fitMode: "bilinear4" | "planar" | "diagonal" | "single";
+  etaRefPermille: number;
+  ambientC: number;
+  maxPowerRequiredPct: number;
+}
+
 export interface CascadePidRecommendation {
   style: TuningStyle;
   heat: { kp: number; ki: number; kd: number; i_limit_permille: number };
@@ -91,6 +104,7 @@ export interface IdentificationResult {
   duct: DuctModel | null;
   operatingPoints: OperatingPointSummary[];
   feedforward: FeedforwardRecommendation | null;
+  thermalMap: ThermalMap3x3 | null;
   warnings: string[];
   notes: string[];
 }
@@ -423,14 +437,27 @@ export function identifyDuctAndLoad(
     { stage: "load_low", label: "低雾 / 低风", mist: 1, air: 1 },
     { stage: "load_mid", label: "中雾 / 中风", mist: 2, air: 2 },
     { stage: "load_high", label: "高雾 / 高风", mist: 3, air: 3 },
+    { stage: "load_m1a1", label: "低雾 / 低风", mist: 1, air: 1 },
+    { stage: "load_m1a2", label: "低雾 / 中风", mist: 1, air: 2 },
+    { stage: "load_m1a3", label: "低雾 / 高风", mist: 1, air: 3 },
+    { stage: "load_m2a1", label: "中雾 / 低风", mist: 2, air: 1 },
+    { stage: "load_m2a2", label: "中雾 / 中风", mist: 2, air: 2 },
+    { stage: "load_m2a3", label: "中雾 / 高风", mist: 2, air: 3 },
+    { stage: "load_m3a1", label: "高雾 / 低风", mist: 3, air: 1 },
+    { stage: "load_m3a2", label: "高雾 / 中风", mist: 3, air: 2 },
+    { stage: "load_m3a3", label: "高雾 / 高风", mist: 3, air: 3 },
   ];
 
   const taggedLoad = points.filter((p) => p.stage?.startsWith("load_"));
   let activeDuctSegment: AutoTunePoint[] = taggedLoad;
 
   if (taggedLoad.length >= 20) {
+    const seenStages = new Set<string>();
     for (const def of loadStages) {
+      if (seenStages.has(def.stage)) continue;
       const slice = points.filter((p) => p.stage === def.stage);
+      if (slice.length < 10) continue;
+      seenStages.add(def.stage);
       const summary = summarizeOperatingWindow(
         slice,
         def.label,
@@ -618,6 +645,168 @@ export function identifyDuctAndLoad(
   };
 }
 
+function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+    }
+    if (Math.abs(M[pivot][col]) < 1e-9) return null;
+    if (pivot !== col) {
+      const tmp = M[col];
+      M[col] = M[pivot];
+      M[pivot] = tmp;
+    }
+    const div = M[col][col];
+    for (let c = col; c <= n; c++) M[col][c] /= div;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let c = col; c <= n; c++) M[r][c] -= factor * M[col][c];
+    }
+  }
+  return M.map((row) => row[n]);
+}
+
+function fitSurfaceCoefficients(
+  samples: Array<{ u: number; v: number; y: number }>,
+): { mode: "bilinear4" | "planar" | "diagonal" | "single"; evalAt: (u: number, v: number) => number } {
+  if (samples.length === 1) {
+    const y0 = samples[0].y;
+    return { mode: "single", evalAt: () => y0 };
+  }
+
+  // Try 4-parameter bilinear surface: y = c0 + cm*u + ca*v + cma*(u*v)
+  const buildNormal = (feats: (s: { u: number; v: number }) => number[]) => {
+    const k = feats(samples[0]).length;
+    const xtx = Array.from({ length: k }, () => Array(k).fill(0));
+    const xty = Array(k).fill(0);
+    for (const s of samples) {
+      const f = feats(s);
+      for (let i = 0; i < k; i++) {
+        xty[i] += f[i] * s.y;
+        for (let j = 0; j < k; j++) xtx[i][j] += f[i] * f[j];
+      }
+    }
+    return solveLinearSystem(xtx, xty);
+  };
+
+  if (samples.length >= 4) {
+    const beta4 = buildNormal((s) => [1, s.u, s.v, s.u * s.v]);
+    if (beta4) {
+      return {
+        mode: "bilinear4",
+        evalAt: (u, v) => beta4[0] + beta4[1] * u + beta4[2] * v + beta4[3] * u * v,
+      };
+    }
+  }
+
+  if (samples.length >= 3) {
+    const beta3 = buildNormal((s) => [1, s.u, s.v]);
+    if (beta3) {
+      return {
+        mode: "planar",
+        evalAt: (u, v) => beta3[0] + beta3[1] * u + beta3[2] * v,
+      };
+    }
+  }
+
+  // Collinear (diagonal low/mid/high) fallback: fit slope vs d = (u+v)/2 and split 68% mist / 32% air
+  const meanD = samples.reduce((acc, s) => acc + 0.5 * (s.u + s.v), 0) / samples.length;
+  const meanY = samples.reduce((acc, s) => acc + s.y, 0) / samples.length;
+  let num = 0;
+  let den = 0;
+  for (const s of samples) {
+    const d = 0.5 * (s.u + s.v) - meanD;
+    num += d * (s.y - meanY);
+    den += d * d;
+  }
+  const slope = den > 1e-6 ? num / den : 0;
+  const intercept = meanY - slope * meanD;
+  return {
+    mode: "diagonal",
+    evalAt: (u, v) => intercept + slope * (0.68 * u + 0.32 * v),
+  };
+}
+
+/**
+ * Fit the complete 3×3 physical transfer-efficiency η[mist][air] and conservative holding-power
+ * feedforward table from 4-corner (or diagonal/arbitrary) operating points.
+ */
+export function fitThermalMap3x3(
+  operatingPoints: OperatingPointSummary[],
+  ambientC: number,
+): ThermalMap3x3 | null {
+  const valid = operatingPoints.filter(
+    (o) => o.mistLevel >= 1 && o.mistLevel <= 3 && o.airLevel >= 1 && o.airLevel <= 3,
+  );
+  if (!valid.length) return null;
+
+  const etaSamples = valid.map((o) => ({
+    u: o.mistLevel - 2,
+    v: o.airLevel - 2,
+    y: o.efficiency * 1000,
+  }));
+  const pwrSamples = valid.map((o) => ({
+    u: o.mistLevel - 2,
+    v: o.airLevel - 2,
+    // Keep feedforward power conservative (~85% of steady requirement) so inner PI stays positively active.
+    y: o.requiredPowerFor42Pct * 10 * 0.85,
+  }));
+
+  const etaFit = fitSurfaceCoefficients(etaSamples);
+  const pwrFit = fitSurfaceCoefficients(pwrSamples);
+
+  const etaPermille: number[][] = [];
+  const powerFfPermille: number[][] = [];
+  const potFor42C: number[][] = [];
+  const measuredMask: boolean[][] = [];
+
+  for (let m = 0; m < 3; m++) {
+    etaPermille[m] = [];
+    powerFfPermille[m] = [];
+    potFor42C[m] = [];
+    measuredMask[m] = [];
+    for (let a = 0; a < 3; a++) {
+      const u = m - 1;
+      const v = a - 1;
+      const direct = valid.find((o) => o.mistLevel === m + 1 && o.airLevel === a + 1);
+      measuredMask[m][a] = !!direct;
+      const rawEta = etaFit.evalAt(u, v);
+      const rawPwr = pwrFit.evalAt(u, v);
+      const etaVal = Math.round(clamp(rawEta, 250, 620));
+      const pwrVal = Math.round(clamp(rawPwr, 25, 250));
+      etaPermille[m][a] = etaVal;
+      powerFfPermille[m][a] = pwrVal;
+      potFor42C[m][a] = roundTo(
+        clamp(ambientC + ((42 - ambientC) * 1000) / etaVal, 45, 92),
+        1,
+      );
+    }
+  }
+
+  const maxPowerRequiredPct = roundTo(
+    Math.max(
+      ...valid.map((o) => o.requiredPowerFor42Pct),
+      ...powerFfPermille.flat().map((p) => p / 8.5),
+    ),
+    1,
+  );
+
+  return {
+    etaPermille,
+    powerFfPermille,
+    potFor42C,
+    measuredMask,
+    fitMode: etaFit.mode,
+    etaRefPermille: etaPermille[1][1],
+    ambientC: roundTo(ambientC, 1),
+    maxPowerRequiredPct,
+  };
+}
+
 /**
  * Derive firmware feedforward constants (`APP_HEAT_FF_POT_*` & `APP_HEAT_FF_POWER_*`)
  * from measured steady-state operating points.
@@ -701,6 +890,7 @@ export function identifyThermalSystem(
       duct: null,
       operatingPoints: [],
       feedforward: null,
+      thermalMap: null,
       warnings: ["有效采样点不足（至少需要 15 个点）"],
       notes,
     };
@@ -719,7 +909,7 @@ export function identifyThermalSystem(
   const pot = identifyPotModel(points, ambientC);
   if (!pot) {
     warnings.push(
-      "未检测到明显的干锅无风阶跃段（维护模式 20% 加热至 75°C），内环将按保守默认值估算。",
+      "未检测到明显的干锅无风阶跃段（维护模式加热升温），内环将按保守默认值估算。",
     );
   } else {
     notes.push(
@@ -739,6 +929,20 @@ export function identifyThermalSystem(
   }
 
   const feedforward = computeFeedforward(operatingPoints);
+  const thermalMap = fitThermalMap3x3(operatingPoints, ambientC);
+  if (thermalMap) {
+    const modeLabel =
+      thermalMap.fitMode === "bilinear4"
+        ? "4 角双线性精确拟合（含雾×风交叉项）"
+        : thermalMap.fitMode === "planar"
+          ? "3 点平面拟合"
+          : thermalMap.fitMode === "diagonal"
+            ? "对角线推算（建议跑 4 角标定以精确覆盖非对角档位）"
+            : "单点外推";
+    notes.push(
+      `3×3 物理热控矩阵：${modeLabel} · 中心效率 η_ref=${thermalMap.etaRefPermille}‰ · 最高预测稳态功率 ${thermalMap.maxPowerRequiredPct}%`,
+    );
+  }
   if (feedforward?.powerHeadroomWarning) {
     warnings.push(
       `高雾/高风档下预测稳态功率偏高，建议将 app_config.h 中 APP_HEAT_PID_OUTPUT_MAX_PERMILLE 提高至 ${feedforward.recommendedMaxOutputPermille}‰（${(feedforward.recommendedMaxOutputPermille / 10).toFixed(0)}%）。`,
@@ -751,6 +955,7 @@ export function identifyThermalSystem(
     duct,
     operatingPoints,
     feedforward,
+    thermalMap,
     warnings,
     notes,
   };
@@ -861,26 +1066,33 @@ export function formatAppConfigSnippet(
     `#define APP_HEAT_INNER_PID_KD_DEFAULT_MILLI     ${Math.round(pid.preheat.kd * 1000)}`,
     `#define APP_HEAT_INNER_PID_I_LIMIT_DEFAULT      ${pid.preheat.i_limit_permille}`,
   ];
+  if (id.thermalMap) {
+    const tm = id.thermalMap;
+    const fmtRow = (row: number[]) =>
+      row.map((v) => `${v}U`.padStart(4)).join(", ");
+    lines.push(
+      "",
+      `/* === 3×3 物理传热效率与维持功率矩阵（${tm.fitMode === "bilinear4" ? "4 角双线性精确拟合" : "拟合推算"}，可直接替换 app_config.h 同名宏） === */`,
+      `#define APP_HEAT_ETA_REF_PERMILLE               ${tm.etaRefPermille}U`,
+      `#define APP_HEAT_ETA_MAP_DEFAULT_INIT { \\`,
+      `\t{ ${fmtRow(tm.etaPermille[0])} }, /* 低雾: 低风 / 中风 / 高风 */ \\`,
+      `\t{ ${fmtRow(tm.etaPermille[1])} }, /* 中雾: 低风 / 中风 / 高风 */ \\`,
+      `\t{ ${fmtRow(tm.etaPermille[2])} }, /* 高雾: 低风 / 中风 / 高风 */ \\`,
+      `}`,
+      "",
+      `#define APP_HEAT_POWER_FF_MAP_DEFAULT_INIT { \\`,
+      `\t{ ${fmtRow(tm.powerFfPermille[0])} }, /* 低雾: 低风 / 中风 / 高风 */ \\`,
+      `\t{ ${fmtRow(tm.powerFfPermille[1])} }, /* 中雾: 低风 / 中风 / 高风 */ \\`,
+      `\t{ ${fmtRow(tm.powerFfPermille[2])} }, /* 高雾: 低风 / 中风 / 高风 */ \\`,
+      `}`,
+    );
+  }
   if (id.feedforward) {
     const ff = id.feedforward;
     lines.push(
       "",
-      `#define APP_HEAT_FF_POT_BASE_OFFSET_DECI_C      ${ff.potBaseOffsetDeciC}`,
-      `#define APP_HEAT_FF_POT_MIST_LOW_DECI_C         ${ff.potMistLowDeciC}`,
-      `#define APP_HEAT_FF_POT_MIST_MID_DECI_C         ${ff.potMistMidDeciC}`,
-      `#define APP_HEAT_FF_POT_MIST_HIGH_DECI_C        ${ff.potMistHighDeciC}`,
-      `#define APP_HEAT_FF_POT_AIR_LOW_DECI_C          ${ff.potAirLowDeciC}`,
-      `#define APP_HEAT_FF_POT_AIR_MID_DECI_C          ${ff.potAirMidDeciC}`,
-      `#define APP_HEAT_FF_POT_AIR_HIGH_DECI_C         ${ff.potAirHighDeciC}`,
-      "",
-      `#define APP_HEAT_FF_POWER_BASE_PERMILLE         ${ff.powerBasePermille}U`,
-      `#define APP_HEAT_FF_POWER_MIST_LOW_PERMILLE     ${ff.powerMistLowPermille}U`,
-      `#define APP_HEAT_FF_POWER_MIST_MID_PERMILLE     ${ff.powerMistMidPermille}U`,
-      `#define APP_HEAT_FF_POWER_MIST_HIGH_PERMILLE    ${ff.powerMistHighPermille}U`,
-      `#define APP_HEAT_FF_POWER_AIR_LOW_PERMILLE      ${ff.powerAirLowPermille}U`,
-      `#define APP_HEAT_FF_POWER_AIR_MID_PERMILLE      ${ff.powerAirMidPermille}U`,
-      `#define APP_HEAT_FF_POWER_AIR_HIGH_PERMILLE     ${ff.powerAirHighPermille}U`,
       `#define APP_HEAT_PID_OUTPUT_MAX_PERMILLE        ${ff.recommendedMaxOutputPermille}U`,
+      `/* 兼容参考偏移量：APP_HEAT_FF_POT_MIST_HIGH_DECI_C=${ff.potMistHighDeciC}, APP_HEAT_FF_POT_AIR_HIGH_DECI_C=${ff.potAirHighDeciC} */`,
     );
   }
   return lines.join("\n");

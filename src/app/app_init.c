@@ -116,6 +116,13 @@ int app_init(void)
 		}
 	}
 
+	heat_thermal_map_t thermal_map;
+	if (settings_store_load_thermal_map(&thermal_map) == 0) {
+		if (heat_control_set_thermal_map(&thermal_map) != 0) {
+			LOG_WRN("stored thermal 3x3 map out of range, keeping defaults");
+		}
+	}
+
 	/* 雾化服务包含对独立雾化板的链路建立与状态机准备。 */
 	ret = mist_service_init();
 	if (ret != 0) {

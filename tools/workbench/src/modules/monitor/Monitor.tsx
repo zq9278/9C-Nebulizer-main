@@ -173,12 +173,12 @@ export function Monitor() {
       color: "purple",
     },
     {
-      title: "风机输出",
+      title: "风机输出 / 转速",
       value: r ? String(r.fan_output) : "—",
       unit: "%",
       pin: r
-        ? `基础 ${r.fan_base}% + ${(r.fan_boost / 10).toFixed(1)}%`
-        : "风机辅助 PID",
+        ? `PA4 · ${r.fan_rpm ?? 0} RPM · 基础 ${r.fan_base}%`
+        : "PA4 测速 · 风机辅助 PID",
       icon: Wind,
       color: "green",
     },
@@ -260,6 +260,10 @@ export function Monitor() {
               {r
                 ? `${levelLabels[r.mist_actual] ?? r.mist_actual} / ${mistFaultLabel(r.mist_fault)}`
                 : "—"}
+            </dd>
+            <dt>风机转速（PA4）</dt>
+            <dd>
+              {r ? `${r.fan_rpm ?? 0} RPM（输出 ${r.fan_output}%）` : "—"}
             </dd>
             <dt>磁铁盖</dt>
             <dd className={r && !r.cover ? "error-text" : ""}>

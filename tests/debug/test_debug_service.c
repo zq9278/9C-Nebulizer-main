@@ -59,6 +59,8 @@ int settings_store_save_delayed(const treatment_config_t *c) { (void)c; saves++;
 void settings_store_poll(void) {}
 #define SAVE(name) int settings_store_save_##name##_delayed(const pid_params_t *p) { (void)p; saves++; return 0; }
 SAVE(pid) SAVE(preheat_pid) SAVE(fan_pid)
+int settings_store_save_thermal_map_delayed(const heat_thermal_map_t *m) { (void)m; saves++; return 0; }
+bool heat_control_take_thermal_map_dirty(heat_thermal_map_t *m) { (void)m; return false; }
 void safety_service_enter_safe_state(fault_code_t f) { (void)f; heat_output = 0; mist_running = false; }
 void safety_service_acknowledge_resume(void) {}
 bool fault_manager_clear(void) { return app_context_clear_fault(); }

@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Radio,
   Sparkles,
+  Wind,
 } from "lucide-react";
 import {
   project,
@@ -33,11 +34,13 @@ import { Installation } from "./modules/installation/Installation";
 import { Logs } from "./modules/logs/Logs";
 import { Stability } from "./modules/Stability";
 import { AutoTune } from "./modules/autotune/AutoTune";
+import { FanBlockageTest } from "./modules/fan/FanBlockageTest";
 import { Panel, Badge } from "./components/ui";
 const modules = [
   { id: "overview", label: "设备概览", en: "Overview", icon: Box },
   { id: "monitor", label: "设备调试工作台", en: "Diagnostics", icon: Activity },
   { id: "autotune", label: "热控自动整定", en: "Auto-Tune", icon: Sparkles },
+  { id: "fan_test", label: "堵口转速标定", en: "Fan Blockage", icon: Wind },
   {
     id: "parameters",
     label: "参数调试",
@@ -311,6 +314,9 @@ export default function App() {
               {page === "logs" && <Logs />}
               <div hidden={page !== "autotune"}>
                 <AutoTune visible={page === "autotune"} />
+              </div>
+              <div hidden={page !== "fan_test"}>
+                <FanBlockageTest visible={page === "fan_test"} />
               </div>
               <div hidden={page !== "stability"}>
                 <Stability visible={page === "stability"} />
