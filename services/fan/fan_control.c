@@ -151,7 +151,7 @@ int fan_control_step(const telemetry_status_t *status)
 	 * 避免热控尚未稳态时风机盲目拉高风量把干锅余热冲向出口、与加热串级环互搏。
 	 */
 	int16_t effective_error = error_deci_c - APP_FAN_PID_DEADBAND_DECI_C;
-	bool heat_off = (status->heat_diag.output_permille == 0U);
+	bool heat_off = (status->heat_diag.output_permille <= 20U);
 
 	if ((effective_error <= 0) || !heat_off) {
 		now_ms = runtime_now_ms();

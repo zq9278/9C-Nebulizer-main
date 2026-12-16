@@ -19,6 +19,8 @@ static bool reset_drops_cover;
 static unsigned boot_requests;
 static bool mist_running, preheat_ready_seen;
 static mist_level_t mist_level;
+static uint8_t last_uart_treatment_evt;
+static unsigned uart_treatment_evt_count;
 
 void platform_enter_boot(uint16_t frame) { (void)frame; boot_requests++; }
 void platform_log(const char *level, const char *format, ...) { (void)level; (void)format; }
@@ -30,7 +32,8 @@ int host_comm_service_send_ack(uint16_t frame, uint8_t cmd, bool ok, uint8_t err
 SEND(status, telemetry_status_t) SEND(runtime, telemetry_status_t) SEND(config, treatment_config_t)
 SEND(pid, pid_params_t) SEND(preheat_pid, pid_params_t) SEND(fan_pid, pid_params_t)
 SEND(maintenance, maintenance_control_t)
-int host_comm_service_send_treatment_event(uint8_t id, const telemetry_status_t *s) { (void)id; (void)s; return 0; }
+int host_comm_service_send_treatment_event(uint8_t id, const telemetry_status_t *s)
+{ (void)s; last_uart_treatment_evt = id; uart_treatment_evt_count++; return 0; }
 bool host_comm_service_rx_pending(void) { return false; }
 bool host_comm_service_tx_busy(void) { return false; }
 bool host_comm_tx_has_pending(void) { return false; }
@@ -100,6 +103,8 @@ static void reset(void)
     mist_running = preheat_ready_seen = false;
     mist_level = MIST_LEVEL_UI_OFF;
     preheat_ready_pending = false;
+    last_uart_treatment_evt = 0;
+    uart_treatment_evt_count = 0;
 }
 
 static void complete_pending_start(void)
@@ -235,6 +240,77 @@ static void test_nonblocking_otp_and_state_guards(void)
     cmd.command_id = HOST_CMD_START; cmd.data_len = 0;
     app_handle_host_command(&cmd);
     assert(otp_begins == before && serial_error == HOST_ERR_STATE_REJECTED);
+
+    /* Disconnected outlet NTC (-40.0C) blocks START and CLEAR_FAULT with HOST_ERR_SENSOR_NTC_OPEN (0x46). */
+    app_ctx.status.config.keep_warm_enabled = false;
+    app_ctx.status.state = TREATMENT_STATE_READY;
+    app_ctx.status.fault = FAULT_NONE;
+    app_ctx.status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = -400;
+    cmd.command_id = HOST_CMD_START; cmd.data_len = 0;
+    app_handle_host_command(&cmd);
+    assert(otp_begins == before && serial_error == HOST_ERR_SENSOR_NTC_OPEN);
+    app_ctx.status.state = TREATMENT_STATE_FAULT;
+    app_ctx.status.fault = FAULT_SENSOR_NTC_OPEN;
+    cmd.command_id = HOST_CMD_CLEAR_FAULT;
+    app_handle_host_command(&cmd);
+    assert(serial_error == HOST_ERR_SENSOR_NTC_OPEN && app_ctx.status.state == TREATMENT_STATE_FAULT);
+    /* Reconnecting the sensor allows CLEAR_FAULT to succeed and return to READY. */
+    app_ctx.status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = 250;
+    serial_error = 0xFF;
+    app_handle_host_command(&cmd);
+    assert(serial_error == 0 && app_ctx.status.state == TREATMENT_STATE_READY && app_ctx.status.fault == FAULT_NONE);
+
+    /* Outlet blockage during active treatment -> CLEAR_FAULT pauses current session (preserving remaining_sec
+     * and keeping actuators off, even with keep_warm enabled) and waits for user RESUME! */
+    reset();
+    app_ctx.status.config.mode = TREATMENT_MODE_HOT;
+    app_ctx.status.config.keep_warm_enabled = true;
+    app_ctx.status.config.mist_level = MIST_LEVEL_UI_MID;
+    app_ctx.status.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = 380;
+    app_ctx.status.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = 740;
+    cmd.command_id = HOST_CMD_START; cmd.data_len = 0;
+    app_handle_host_command(&cmd);
+    complete_pending_start();
+    assert(app_ctx.status.state == TREATMENT_STATE_RUNNING_HOT);
+    assert(last_uart_treatment_evt == HOST_TREATMENT_EVT_STARTED);
+    app_run_control_phase();
+    assert(mist_running);
+    app_ctx.status.remaining_sec = 331U; /* 05:31 remaining */
+
+    /* Simulate FAULT_OUTLET_BLOCKED occurring mid-treatment */
+    app_event_t block_evt = { .type = APP_EVT_FAULT, .data.fault = FAULT_OUTLET_BLOCKED };
+    app_handle_event(&block_evt);
+    assert(app_ctx.status.state == TREATMENT_STATE_FAULT && app_ctx.status.fault == FAULT_OUTLET_BLOCKED);
+    assert(!mist_running && heat_output == 0);
+    assert(app_ctx.status.remaining_sec == 331U);
+
+    /* Simulate heartbeat expiring while user drains water in FAULT, then user clicks CLEAR_FAULT */
+    test_runtime_ms += APP_HOST_HEARTBEAT_TIMEOUT_MS + 5000U;
+    cmd.command_id = HOST_CMD_CLEAR_FAULT;
+    serial_error = 0xFF;
+    app_handle_host_command(&cmd);
+    assert(serial_error == 0);
+    assert(app_ctx.status.fault == FAULT_NONE);
+    assert(app_ctx.status.state == TREATMENT_STATE_PAUSED); /* Paused, NOT KEEP_WARM or READY! */
+    assert(app_ctx.status.remaining_sec == 331U);
+    assert(last_uart_treatment_evt == HOST_TREATMENT_EVT_PAUSED);
+    assert(g_nebulizer_debug.events[(g_nebulizer_debug.event_sequence - 1U) % DEBUG_EVENT_COUNT].type == 4U &&
+           g_nebulizer_debug.events[(g_nebulizer_debug.event_sequence - 1U) % DEBUG_EVENT_COUNT].code == SAFETY_PAUSE_OUTLET_BLOCKED);
+    app_run_control_phase();
+    assert(!mist_running && heat_output == 0); /* Remains strictly paused waiting for user RESUME */
+
+    /* User clicks RESUME (continue): resumes remaining 331s treatment and emits HOST_TREATMENT_EVT_RESUMED! */
+    test_runtime_ms += APP_HOST_HEARTBEAT_TIMEOUT_MS + 2000U;
+    cmd.command_id = HOST_CMD_RESUME;
+    serial_error = 0xFF;
+    app_handle_host_command(&cmd);
+    assert(serial_error == 0);
+    assert(app_ctx.status.state == TREATMENT_STATE_RUNNING_HOT);
+    assert(app_ctx.status.remaining_sec == 331U);
+    assert(app_context_heartbeat_alive(test_runtime_ms));
+    assert(last_uart_treatment_evt == HOST_TREATMENT_EVT_RESUMED);
+    app_run_control_phase();
+    assert(mist_running);
 }
 
 static void request(uint32_t seq, uint32_t session, uint32_t cmd, const void *payload, uint32_t length)
@@ -274,7 +350,11 @@ static void test_commands_and_routing(void)
     request(5, 123, HOST_CMD_START, NULL, 0); assert(app_ctx.status.state == TREATMENT_STATE_RUNNING_HOT && otp_begins == 1);
     request(5, 123, HOST_CMD_START, NULL, 0); assert(otp_begins == 1);
     request(6, 123, HOST_CMD_PAUSE, NULL, 0); assert(app_ctx.status.state == TREATMENT_STATE_PAUSED);
+    assert(g_nebulizer_debug.events[(g_nebulizer_debug.event_sequence - 1U) % DEBUG_EVENT_COUNT].type == 4U &&
+           g_nebulizer_debug.events[(g_nebulizer_debug.event_sequence - 1U) % DEBUG_EVENT_COUNT].code == SAFETY_PAUSE_MANUAL);
     request(7, 123, HOST_CMD_RESUME, NULL, 0); assert(app_ctx.status.state == TREATMENT_STATE_RUNNING_HOT);
+    assert(g_nebulizer_debug.events[(g_nebulizer_debug.event_sequence - 1U) % DEBUG_EVENT_COUNT].type == 1U &&
+           g_nebulizer_debug.events[(g_nebulizer_debug.event_sequence - 1U) % DEBUG_EVENT_COUNT].code == HOST_TREATMENT_EVT_RESUMED);
     serial.command_id = HOST_CMD_STOP; serial.data_len = 0;
     app_handle_host_command(&serial); assert(!serial_error && app_ctx.status.state == TREATMENT_STATE_READY);
     request(8, 123, DEBUG_CMD_RELEASE, NULL, 0); assert(!debug_service_owned());

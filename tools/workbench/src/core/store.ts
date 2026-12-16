@@ -36,6 +36,7 @@ export interface State {
   error: string | null;
   recording: boolean;
   warm: number | null;
+  pauseReason: number | null;
 }
 let state: State = {
   connected: false,
@@ -53,6 +54,7 @@ let state: State = {
   error: null,
   recording: false,
   warm: null,
+  pauseReason: null,
 };
 const listeners = new Set<() => void>();
 const snapshotListeners = new Set<(snap: Snapshot) => void>();
@@ -235,11 +237,24 @@ export function init() {
           logs: appendLog(state.logs, message, "error"),
         });
       }
+      const wasOutletBlocked = previousFault === 18;
       previousFault = snap.runtime.fault;
+      const inferredBlockedPause =
+        wasOutletBlocked && snap.runtime.fault === 0 && snap.runtime.state === 6;
+      const clearPause = snap.runtime.state !== 6 && state.pauseReason !== null;
+      const pausePatch = inferredBlockedPause
+        ? { pauseReason: 6 }
+        : clearPause
+          ? { pauseReason: null }
+          : {};
       schedule(
         isNewSample
-          ? { snapshot: snap, revision: ++revisionCounter }
-          : { snapshot: snap },
+          ? {
+              snapshot: snap,
+              revision: ++revisionCounter,
+              ...pausePatch,
+            }
+          : { snapshot: snap, ...pausePatch },
       );
       for (const f of snapshotListeners) f(snap);
     }
@@ -266,9 +281,16 @@ export function init() {
         message,
         level: "event",
       };
+      const nextPauseReason =
+        data?.type === 4
+          ? Number(data.code || 0) || null
+          : data?.type === 3
+            ? 5
+            : state.pauseReason;
       update({
         events: [entry, ...state.events].slice(0, 1000),
         logs: appendLog(state.logs, message, "event"),
+        pauseReason: nextPauseReason,
       });
     }
     if (name === "progress" && state.progress !== data.value) {
@@ -323,6 +345,7 @@ export async function connect(options: Record<string, unknown>) {
     connecting: true,
     fresh: false,
     snapshot: null,
+    pauseReason: null,
     revision: ++revisionCounter,
   });
   try {

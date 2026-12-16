@@ -354,7 +354,7 @@ function formatFanBlockageSnippet(
     `/* 实测结论：PA4 转速可独立判堵 (基准=${baseLabel}, 方向=${direction === "up" ? "升高" : "降低"}) */`,
     `#define APP_FAN_BLOCK_DETECT_ENABLED     1U`,
     `#define APP_FAN_BLOCK_RPM_RISES          ${dirMacro}`,
-    `#define APP_FAN_BLOCK_DEBOUNCE_MS        6000U  /* 连续满足 6 秒判出雾口堵塞 */`,
+    `#define APP_FAN_BLOCK_RPM_DEBOUNCE_MS    8000U  /* 连续满足 8 秒判出雾口堵塞 */`,
     `#define APP_FAN_BLOCK_LOW_THR_RPM        ${thrVal(low)}U   /* 低档 30%: ${baseVal(low)} -> ${blkVal(low)} RPM */`,
     `#define APP_FAN_BLOCK_MID_THR_RPM        ${thrVal(mid)}U   /* 中档 35%: ${baseVal(mid)} -> ${blkVal(mid)} RPM */`,
     `#define APP_FAN_BLOCK_HIGH_THR_RPM       ${thrVal(high)}U   /* 高档 40%: ${baseVal(high)} -> ${blkVal(high)} RPM */`,

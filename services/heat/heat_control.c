@@ -36,6 +36,7 @@ struct heat_control_ctx {
 	int32_t outer_i_raw;
 	int32_t outer_d_filt_raw;
 	int16_t outer_last_meas_deci_c;
+	int16_t outer_last_d10_meas;
 	int16_t outer_hist_deci_c[5];     /* 最近 5 个外环周期（10s）的 PB11 历史 */
 	int16_t outer_pot_hist_deci_c[5]; /* 最近 5 个外环周期（10s）的 PA5 历史，供稳态自学习判稳 */
 	uint32_t last_outer_update_ms;
@@ -78,6 +79,7 @@ struct heat_control_ctx {
 	bool ambient_valid;
 
 	bool pa5_heat_limited;
+	bool started_with_hot_pot;
 };
 
 static struct heat_control_ctx heat_ctx;
@@ -232,17 +234,47 @@ static uint32_t heat_control_gain_scale_permille(uint16_t eta_permille)
 	return scale;
 }
 
+static int16_t heat_control_calc_soak_excess(const telemetry_status_t *status)
+{
+	int16_t pot_bottom;
+	int32_t excess;
+
+	if ((status == NULL) ||
+	    status->sensors.ntc_open[BOARD_NTC_POWER_STAGE] ||
+	    status->sensors.ntc_short[BOARD_NTC_POWER_STAGE]) {
+		return 0;
+	}
+	pot_bottom = status->sensors.ntc_deci_c[BOARD_NTC_POWER_STAGE];
+	if (pot_bottom <= APP_NTC_OPEN_TEMP_DECI_C) {
+		return 0;
+	}
+	excess = (int32_t)pot_bottom - (int32_t)heat_ctx.ambient_deci_c -
+		 APP_HEAT_SOAK_DEADBAND_DECI_C;
+	return clamp_i16(excess, 0, 450);
+}
+
+static int16_t heat_control_calc_soak_comp(int16_t soak_excess_deci_c)
+{
+	if (soak_excess_deci_c <= 0) {
+		return 0;
+	}
+	return (int16_t)(((int32_t)soak_excess_deci_c *
+			  (int32_t)APP_HEAT_SOAK_WEIGHT_PERMILLE + 500) / 1000);
+}
+
 /*
- * 室温自适应 3×3 物理锅温前馈：
- *   T_pot,ff = T_amb + (target - T_amb) / η[mist][air]
- * 单一公式自动覆盖 9 种（雾量 × 风量）组合、35~45°C 目标温度与冬夏室温。
+ * 室温 + PB10 整锅蓄热自适应 3×3 物理锅温前馈：
+ *   T_pot,ff = T_amb + max(0, target - T_amb - soak_comp(PB10)) / η[mist][air]
+ * 单一公式同时覆盖冷机极速升温、长时整锅热透及热锅停机再启动零超调。
  */
 static int16_t heat_control_calc_pot_ff(int16_t target_outlet_deci_c,
 					mist_level_t mist_level,
-					air_level_t air_level)
+					air_level_t air_level,
+					int16_t soak_excess_deci_c)
 {
 	int32_t amb = (int32_t)heat_ctx.ambient_deci_c;
-	int32_t delta = (int32_t)target_outlet_deci_c - amb;
+	int32_t soak_comp = (int32_t)heat_control_calc_soak_comp(soak_excess_deci_c);
+	int32_t delta = (int32_t)target_outlet_deci_c - amb - soak_comp;
 	uint16_t eta = heat_control_lookup_eta_permille(mist_level, air_level);
 	int32_t pot;
 
@@ -305,6 +337,7 @@ static void heat_control_posture_update(const telemetry_status_t *status,
 					int16_t target_temp,
 					int16_t outlet_temp,
 					int16_t kettle_temp,
+					int16_t soak_excess_deci_c,
 					int16_t error_out,
 					int16_t d10_meas,
 					int16_t d10_pot,
@@ -314,8 +347,11 @@ static void heat_control_posture_update(const telemetry_status_t *status,
 {
 	uint8_t m = 1U;
 	uint8_t a = 1U;
+	int16_t soak_comp = heat_control_calc_soak_comp(soak_excess_deci_c);
 	int16_t pot_above_amb = kettle_temp - heat_ctx.ambient_deci_c;
-	int16_t out_above_amb = outlet_temp - heat_ctx.ambient_deci_c;
+	int16_t out_above_amb = (int16_t)((int32_t)outlet_temp -
+					  (int32_t)heat_ctx.ambient_deci_c -
+					  (int32_t)soak_comp);
 
 	if (!heat_control_mode_indices(status->config.mist_level,
 				       status->config.air_level, &m, &a)) {
@@ -323,8 +359,8 @@ static void heat_control_posture_update(const telemetry_status_t *status,
 		return;
 	}
 
-	/* 传热效率 η = (PB11 - Tamb)/(PA5 - Tamb) 只取决于气道热平衡，不依赖加热是否归零；
-	 * 只要出口与锅温均平稳且靠近目标 (±1.0C)，即可实时捕捉当前贴眼松紧系数。 */
+	/* 传热效率 η = (PB11 - Tamb - soak_comp)/(PA5 - Tamb) 扣除 PB10 蓄热分量，
+	 * 保证无论冷锅还是热透锅都能无偏跟踪真实贴眼松紧系数。 */
 	bool near_steady = (status->fault == FAULT_NONE) &&
 			   !status->maintenance.active &&
 			   !heat_ctx.pa5_heat_limited &&
@@ -371,7 +407,8 @@ static void heat_control_posture_update(const telemetry_status_t *status,
 
 		int16_t new_pot_ff = heat_control_calc_pot_ff(target_temp,
 							      status->config.mist_level,
-							      status->config.air_level);
+							      status->config.air_level,
+							      soak_excess_deci_c);
 		heat_ctx.outer_i_raw = clamp_i32(heat_ctx.outer_i_raw -
 						 ((int32_t)(new_pot_ff - old_pot_ff) * 1000),
 						 -i_limit_raw, i_limit_raw);
@@ -381,8 +418,8 @@ static void heat_control_posture_update(const telemetry_status_t *status,
 
 /*
  * 固件在线稳态自学习：
- * - 在正常热疗无饱和、无故障且连续 30s 紧锁目标 ±0.5C（出口与锅温均平稳）时，
- *   反算当前 [mist][air] 真实传热效率 η 与维持功率，按 0.75 旧 + 0.25 新平滑微调；
+ * - 在正常热疗无饱和、无故障且连续 30s 紧锁目标 ±0.3C（出口与锅温均平稳）时，
+ *   反算扣除锅底热浸后的当前 [mist][air] 冷基准传热效率 η 与维持功率，按 0.75 旧 + 0.25 新平滑微调；
  * - 同步执行无扰积分补偿（outer_I -= Δpot_ff），学习瞬间锅温目标纹丝不动；
  * - 变化达到门槛后置 dirty 标志，由主循环延迟落盘到 EEPROM（0x40..0x6F）。
  */
@@ -390,6 +427,7 @@ static void heat_control_learn_update(const telemetry_status_t *status,
 				      int16_t target_temp,
 				      int16_t outlet_temp,
 				      int16_t kettle_temp,
+				      int16_t soak_excess_deci_c,
 				      int16_t error_out,
 				      int16_t d10_meas,
 				      int16_t d10_pot,
@@ -413,8 +451,11 @@ static void heat_control_learn_update(const telemetry_status_t *status,
 	}
 	heat_ctx.learn_cooldown_active = false;
 
+	int16_t soak_comp = heat_control_calc_soak_comp(soak_excess_deci_c);
 	int16_t pot_above_amb = kettle_temp - heat_ctx.ambient_deci_c;
-	int16_t out_above_amb = outlet_temp - heat_ctx.ambient_deci_c;
+	int16_t out_above_amb = (int16_t)((int32_t)outlet_temp -
+					  (int32_t)heat_ctx.ambient_deci_c -
+					  (int32_t)soak_comp);
 	bool steady = (status->fault == FAULT_NONE) &&
 		      !status->maintenance.active &&
 		      !heat_ctx.pa5_heat_limited &&
@@ -488,7 +529,8 @@ static void heat_control_learn_update(const telemetry_status_t *status,
 
 		int16_t new_pot_ff = heat_control_calc_pot_ff(target_temp,
 							      status->config.mist_level,
-							      status->config.air_level);
+							      status->config.air_level,
+							      soak_excess_deci_c);
 		/* 无扰学习补偿：把前馈基准变化同步扣减到外环积分，保证锅温目标不跳变。 */
 		heat_ctx.outer_i_raw = clamp_i32(heat_ctx.outer_i_raw -
 						 ((int32_t)(new_pot_ff - old_pot_ff) * 1000),
@@ -515,6 +557,7 @@ static void heat_control_learn_update(const telemetry_status_t *status,
 	(void)target_temp;
 	(void)outlet_temp;
 	(void)kettle_temp;
+	(void)soak_excess_deci_c;
 	(void)error_out;
 	(void)d10_meas;
 	(void)d10_pot;
@@ -555,6 +598,7 @@ static void heat_control_reset_outer(void)
 	heat_ctx.outer_i_raw = 0;
 	heat_ctx.outer_d_filt_raw = 0;
 	heat_ctx.outer_last_meas_deci_c = 0;
+	heat_ctx.outer_last_d10_meas = 0;
 	memset(heat_ctx.outer_hist_deci_c, 0, sizeof(heat_ctx.outer_hist_deci_c));
 	memset(heat_ctx.outer_pot_hist_deci_c, 0, sizeof(heat_ctx.outer_pot_hist_deci_c));
 	heat_ctx.last_outer_update_ms = 0U;
@@ -583,6 +627,7 @@ static void heat_control_reset_all(void)
 {
 	memset(&heat_ctx.diag, 0, sizeof(heat_ctx.diag));
 	heat_ctx.diag.phase = HEAT_CONTROL_PHASE_IDLE;
+	heat_ctx.started_with_hot_pot = false;
 	heat_control_reset_outer();
 	heat_control_reset_inner();
 }
@@ -754,6 +799,7 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 	int16_t outlet2_temp;
 	int16_t target_temp;
 	int16_t error_out;
+	int16_t soak_excess;
 	int16_t pot_ff;
 	int16_t pot_min;
 	int16_t pot_target;
@@ -786,7 +832,10 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 
 	if (status->sensors.ntc_open[BOARD_NTC_OUTLET1] ||
 	    status->sensors.ntc_open[BOARD_NTC_KETTLE] ||
-	    status->sensors.ntc_open[BOARD_NTC_OUTLET2]) {
+	    status->sensors.ntc_open[BOARD_NTC_OUTLET2] ||
+	    (outlet_temp <= APP_NTC_OPEN_TEMP_DECI_C) ||
+	    (kettle_temp <= APP_NTC_OPEN_TEMP_DECI_C) ||
+	    (outlet2_temp <= APP_NTC_OPEN_TEMP_DECI_C)) {
 		heat_control_stop();
 		return FAULT_SENSOR_NTC_OPEN;
 	}
@@ -839,15 +888,24 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 		heat_ctx.ambient_deci_c = outlet_temp;
 		heat_ctx.ambient_valid = true;
 	}
+	soak_excess = heat_control_calc_soak_excess(status);
+	bool entering_from_rest = (previous_phase == HEAT_CONTROL_PHASE_IDLE) ||
+				  (previous_phase == HEAT_CONTROL_PHASE_PA5_KEEP_WARM);
+	bool started_hot = entering_from_rest ?
+			   ((kettle_temp >= APP_HEAT_PREHEAT_POT_READY_DECI_C) &&
+			    (heat_ctx.has_stopped || (outlet_temp >= 260) || (soak_excess >= 30))) :
+			   heat_ctx.started_with_hot_pot;
 	heat_control_prepare_phase(phase);
+	heat_ctx.started_with_hot_pot = started_hot;
 	if (previous_phase != phase) {
-		LOG_INF("heat cascade phase: PB11=%d PA5=%d phase=%u",
-			outlet_temp, kettle_temp, (unsigned int)phase);
+		LOG_INF("heat cascade phase: PB11=%d PA5=%d soak=%d hot=%u phase=%u",
+			outlet_temp, kettle_temp, soak_excess,
+			(unsigned int)heat_ctx.started_with_hot_pot, (unsigned int)phase);
 	}
 
-	/* 计算当前目标与雾/风档位对应的静态前馈基准锅温。 */
+	/* 计算当前目标、雾/风档位及 PB10 整锅热浸状态对应的前馈基准锅温。 */
 	pot_ff = heat_control_calc_pot_ff(target_temp, status->config.mist_level,
-					  status->config.air_level);
+					  status->config.air_level, soak_excess);
 	pot_min = heat_control_pot_target_min(target_temp);
 
 	/* PA5 硬安全干锅限温（95.0C 停热，93.0C 恢复），作为 92.0C 串级限幅外的第二道保险。 */
@@ -940,9 +998,10 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 			heat_ctx.last_outer_update_ms = now_ms;
 			heat_ctx.outer_p_raw = kp_eff * error_out;
 
-			/* 测量值微分 + 一阶低通滤波 + 逼近目标（10.0C 内）上升沿 3 倍预测刹车，防热惯性冲顶。 */
+			/* 测量值微分 + 一阶低通滤波 + 逼近目标（10.0C 内）2s/10s 双尺度上升沿预测刹车，防热惯性冲顶。 */
 			if (heat_ctx.outer_first_sample) {
 				heat_ctx.outer_d_filt_raw = 0;
+				heat_ctx.outer_last_d10_meas = 0;
 				for (size_t k = 0; k < 5U; ++k) {
 					heat_ctx.outer_hist_deci_c[k] = outlet_temp;
 					heat_ctx.outer_pot_hist_deci_c[k] = kettle_temp;
@@ -951,6 +1010,7 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 				d_meas = outlet_temp - heat_ctx.outer_last_meas_deci_c;
 				d10_meas = outlet_temp - heat_ctx.outer_hist_deci_c[0];
 				d10_pot = kettle_temp - heat_ctx.outer_pot_hist_deci_c[0];
+				heat_ctx.outer_last_d10_meas = d10_meas;
 				for (size_t k = 0; k < 4U; ++k) {
 					heat_ctx.outer_hist_deci_c[k] = heat_ctx.outer_hist_deci_c[k + 1U];
 					heat_ctx.outer_pot_hist_deci_c[k] = heat_ctx.outer_pot_hist_deci_c[k + 1U];
@@ -963,16 +1023,23 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 				if ((d_meas > 0) && (error_out < APP_HEAT_BRAKE_BAND_DECI_C)) {
 					d_inst = d_inst * 3;
 				}
+				if ((d10_meas > 0) && (error_out < APP_HEAT_BRAKE_BAND_DECI_C)) {
+					d_inst -= ((int64_t)opid->kd_milli * (int64_t)d10_meas * 360) / 1000;
+				}
 				heat_ctx.outer_d_filt_raw =
 					(heat_ctx.outer_d_filt_raw + (int32_t)d_inst) / 2;
 			}
 			heat_ctx.outer_last_meas_deci_c = outlet_temp;
 			heat_ctx.outer_first_sample = false;
 
-			/* 连续双向积分（不再在 error <= 0 时清零），实现零稳态静差。 */
-			integral_raw = (int64_t)heat_ctx.outer_i_raw +
-				       ((int64_t)ki_eff * error_out *
-					(int64_t)outer_elapsed) / 1000;
+			/* 连续双向积分（不再在 error <= 0 时清零）；超温且未回落时 2.5 倍快速退积分。 */
+			int64_t i_step = ((int64_t)ki_eff * error_out *
+					  (int64_t)outer_elapsed) / 1000;
+			if ((error_out <= -APP_HEAT_OUTLET_OVERTEMP_CUTOFF_DECI_C) &&
+			    (d10_meas >= 0)) {
+				i_step = (i_step * 5) / 2;
+			}
+			integral_raw = (int64_t)heat_ctx.outer_i_raw + i_step;
 			if (integral_raw > i_limit_raw) {
 				integral_raw = i_limit_raw;
 			}
@@ -986,9 +1053,9 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 					 heat_ctx.outer_d_filt_raw) / 1000;
 
 			/*
-			 * 误差自适应 10s 停滞门控 + 内环跟随抗饱和（防热机重启开局 15s 导热滞后狂积风）：
-			 * - 当 PA5 实际锅温仍落后目标锅温 > 2.0C 时，冻结外环正向积分；
-			 * - 远离目标时（如误差 6.0C）要求 10s 爬坡 >= 0.6C 才冻结正积分，贴近目标收严至 0.1C/10s。
+			 * 误差自适应 10s 停滞门控 + 内环跟随抗饱和：
+			 * - 当 PA5 实际锅温落后目标锅温 > 3.5C 时，冻结外环正向积风（允许负积分解退回 0）；
+			 * - 当加热已归零（inner_sat_low）时，允许正积分解退回 0，仅冻结负向继续深积。
 			 */
 			int16_t min_climb_10s = 1;
 			if (error_out > 10) {
@@ -999,12 +1066,12 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 			bool inner_lag_up = kettle_temp < (track_ref - APP_HEAT_INNER_LAG_BAND_DECI_C);
 			bool still_climbing = (d10_meas >= min_climb_10s);
 			bool block_up = ((pot_candidate > APP_HEAT_POT_TARGET_MAX_DECI_C) ||
-					 heat_ctx.inner_sat_high ||
-					 inner_lag_up ||
-					 still_climbing) &&
+					 still_climbing ||
+					 ((heat_ctx.inner_sat_high || inner_lag_up) &&
+					  (candidate_i_raw > 0))) &&
 					(candidate_i_raw > heat_ctx.outer_i_raw);
 			bool block_down = ((pot_candidate < (int32_t)pot_min) ||
-					   heat_ctx.inner_sat_low) &&
+					   (heat_ctx.inner_sat_low && (candidate_i_raw < 0))) &&
 					  (candidate_i_raw < heat_ctx.outer_i_raw);
 
 			if (!block_up && !block_down) {
@@ -1012,24 +1079,27 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 			}
 
 			heat_control_posture_update(status, target_temp, outlet_temp, kettle_temp,
-						    error_out, d10_meas, d10_pot, i_limit_raw,
-						    &pot_ff, now_ms);
+						    soak_excess, error_out, d10_meas, d10_pot,
+						    i_limit_raw, &pot_ff, now_ms);
 			heat_control_learn_update(status, target_temp, outlet_temp, kettle_temp,
-						  error_out, d10_meas, d10_pot, i_limit_raw,
-						  &pot_ff, now_ms);
+						  soak_excess, error_out, d10_meas, d10_pot,
+						  i_limit_raw, &pot_ff, now_ms);
 		}
 
 		int32_t outer_i_deci_c = heat_ctx.outer_i_raw / 1000;
 		int32_t outer_d_deci_c = heat_ctx.outer_d_filt_raw / 1000;
 		int32_t delta_pot_deci_c = (heat_ctx.outer_p_raw + heat_ctx.outer_i_raw +
 					    heat_ctx.outer_d_filt_raw) / 1000;
+		bool hot_pot_ready = (soak_excess >= 80) ||
+				     (heat_ctx.started_with_hot_pot &&
+				      (kettle_temp >= (pot_ff - 80)));
 		/*
-		 * 预测早收油轨迹：
-		 * - 远离目标（误差 > 6.5C）时允许阶段性提前抬升锅温（最高 +10.0C）加速升温，
-		 *   随误差进入 13.0C -> 6.5C 线性撤回至 0，提前放凉高保温干锅；
-		 * - 靠近目标（误差 <= 6.5C）后严格限制单靠比例项最多超出 (pot_ff + outer_I) +1.0C，防过充超调。
+		 * 预测早收油轨迹 + 热锅重启防过充：
+		 * - 仅在冷锅（!hot_pot_ready）且远离目标（误差 > 6.5C）时允许阶段性提前抬升锅温（最高 +10.0C）；
+		 * - 热浸锅/热机二次启动时干锅已处于工作温区，严禁因冷喷嘴瞬态温差把锅壁猛冲到 86~92°C，
+		 *   单靠比例项最多超出 (pot_ff + outer_I) +1.0C，并在锅温到位后限制在 20% 稳态功率包络。
 		 */
-		if (error_out > APP_HEAT_EARLY_BOOST_LOW_ERR_DECI_C) {
+		if (!hot_pot_ready && (error_out > APP_HEAT_EARLY_BOOST_LOW_ERR_DECI_C)) {
 			int32_t boost_deci_c;
 			if (error_out >= APP_HEAT_EARLY_BOOST_HIGH_ERR_DECI_C) {
 				boost_deci_c = APP_HEAT_EARLY_BOOST_MAX_DECI_C;
@@ -1055,6 +1125,11 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 		power_ff = heat_control_calc_power_ff(status->config.mist_level,
 						      status->config.air_level);
 		output_max_permille = heat_control_calc_running_max_permille(error_out);
+		if (hot_pot_ready &&
+		    (kettle_temp >= (pot_ff - 50)) &&
+		    (output_max_permille > APP_HEAT_PID_OUTPUT_MAX_PERMILLE)) {
+			output_max_permille = APP_HEAT_PID_OUTPUT_MAX_PERMILLE;
+		}
 
 		heat_ctx.diag.p_term_raw = heat_ctx.outer_p_raw;
 		heat_ctx.diag.i_term_raw = heat_ctx.outer_i_raw;
@@ -1063,6 +1138,25 @@ fault_code_t heat_control_step(const telemetry_status_t *status)
 
 	output_permille = heat_control_step_inner(pot_target, kettle_temp,
 						  power_ff, output_max_permille, now_ms);
+	if (phase == HEAT_CONTROL_PHASE_PB11_OUTLET) {
+		int16_t d10 = heat_ctx.outer_last_d10_meas;
+		bool over_target_cut =
+			(error_out <= -APP_HEAT_OUTLET_OVERTEMP_CUTOFF_DECI_C) &&
+			(d10 >= -2);
+		bool predictive_cut =
+			(error_out <= 15) &&
+			(d10 > 0) &&
+			((outlet_temp + d10) >=
+			 (target_temp + APP_HEAT_OUTLET_OVERTEMP_CUTOFF_DECI_C));
+
+		if (over_target_cut || predictive_cut) {
+			output_permille = 0U;
+			heat_ctx.inner_sat_low = true;
+			if (heat_ctx.inner_i_raw > 0) {
+				heat_ctx.inner_i_raw = 0;
+			}
+		}
+	}
 
 	heat_ctx.diag.enabled = true;
 	heat_ctx.diag.saturated = heat_ctx.inner_sat_high;
@@ -1109,7 +1203,10 @@ fault_code_t heat_control_keep_warm_step(const telemetry_status_t *status)
 
 	if (status->sensors.ntc_open[BOARD_NTC_KETTLE] ||
 	    status->sensors.ntc_open[BOARD_NTC_OUTLET1] ||
-	    status->sensors.ntc_open[BOARD_NTC_OUTLET2]) {
+	    status->sensors.ntc_open[BOARD_NTC_OUTLET2] ||
+	    (status->sensors.ntc_deci_c[BOARD_NTC_KETTLE] <= APP_NTC_OPEN_TEMP_DECI_C) ||
+	    (status->sensors.ntc_deci_c[BOARD_NTC_OUTLET1] <= APP_NTC_OPEN_TEMP_DECI_C) ||
+	    (status->sensors.ntc_deci_c[BOARD_NTC_OUTLET2] <= APP_NTC_OPEN_TEMP_DECI_C)) {
 		heat_control_stop();
 		return FAULT_SENSOR_NTC_OPEN;
 	}
@@ -1197,7 +1294,6 @@ void heat_control_reset_posture(void)
 	heat_ctx.posture_eta_scale_permille = 1000U;
 	heat_ctx.posture_hold_active = false;
 	heat_ctx.posture_hold_since_ms = 0U;
-	heat_ctx.has_stopped = false;
 }
 
 int heat_control_manual_set(uint16_t output_permille)

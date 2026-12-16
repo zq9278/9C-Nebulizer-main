@@ -57,6 +57,11 @@ static struct ntc_convert_result ntc_convert_raw(uint16_t raw, uint16_t raw_max,
 	/* Preserve the legacy channels' whole-ohm rounding; outlets retain 0.1 ohm. */
 	resistance = outlet ? ((uint64_t)pullup_ohms * raw * 10U) / (raw_max - raw) :
 		(((uint64_t)pullup_ohms * raw) / (raw_max - raw)) * 10U;
+	if (resistance > table[0].resistance_deciohms) {
+		result.open_circuit = true;
+		result.temp_deci_c = -999;
+		return result;
+	}
 	result.temp_deci_c = ntc_interp_temp(resistance, table, count);
 	return result;
 }

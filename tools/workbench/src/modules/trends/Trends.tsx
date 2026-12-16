@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Circle, FolderOpen, Square } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Circle, FolderOpen, Maximize2, Minimize2, Square } from "lucide-react";
 import { TimeSeriesChart } from "@workbench/charts";
 import { SampleBuffer, samplesCsv, parseSamplesCsv } from "@workbench/core";
 import {
@@ -26,6 +26,71 @@ export function Trends({ compact = false }: { compact?: boolean }) {
   );
   const [error, setError] = useState("");
   const [history, setHistory] = useState<SampleBuffer | null>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const osFullscreenRef = useRef(false);
+
+  function enterFullscreen() {
+    setFullscreen(true);
+    const root = document.documentElement;
+    if (typeof root.requestFullscreen === "function" && !document.fullscreenElement) {
+      root
+        .requestFullscreen()
+        .then(() => {
+          osFullscreenRef.current = true;
+        })
+        .catch(() => {
+          osFullscreenRef.current = false;
+        });
+    }
+  }
+
+  function exitFullscreen() {
+    setFullscreen(false);
+    if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+      osFullscreenRef.current = false;
+      void document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  function toggleFullscreen() {
+    if (fullscreen) exitFullscreen();
+    else enterFullscreen();
+  }
+
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement && osFullscreenRef.current) {
+        osFullscreenRef.current = false;
+        setFullscreen(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      if (osFullscreenRef.current && document.fullscreenElement) {
+        osFullscreenRef.current = false;
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        exitFullscreen();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [fullscreen]);
+
   async function loadHistory(file: File) {
     try {
       if (file.size > 50_000_000) throw Error("CSV 超过 50 MB");
@@ -73,8 +138,18 @@ export function Trends({ compact = false }: { compact?: boolean }) {
   return (
     <Panel
       title={compact ? "实时曲线" : "曲线与采集"}
-      description="多通道时序数据 · 温度 / 输出 / 误差"
-      className={compact ? "chart-panel compact" : "chart-panel"}
+      description={
+        fullscreen
+          ? "全屏曲线视图 · 按 Esc 或点击「退出全屏」返回"
+          : "多通道时序数据 · 温度 / 输出 / 误差"
+      }
+      className={
+        fullscreen
+          ? "chart-panel fullscreen"
+          : compact
+            ? "chart-panel compact"
+            : "chart-panel"
+      }
       actions={
         <>
           <Badge tone={!history && s.connected && s.fresh ? "green" : "neutral"}>
@@ -108,6 +183,15 @@ export function Trends({ compact = false }: { compact?: boolean }) {
           <button className={s.recording ? "recording" : ""} onClick={record}>
             {s.recording ? <Square size={12} /> : <Circle size={12} />}{" "}
             {s.recording ? "停止记录" : "记录 CSV"}
+          </button>
+          <button
+            data-testid="chart-fullscreen-btn"
+            className={fullscreen ? "primary" : ""}
+            onClick={toggleFullscreen}
+            title={fullscreen ? "退出全屏 (Esc)" : "全屏查看曲线"}
+          >
+            {fullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}{" "}
+            {fullscreen ? "退出全屏" : "全屏"}
           </button>
         </>
       }

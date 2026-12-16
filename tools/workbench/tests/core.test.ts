@@ -5,12 +5,21 @@ import {
   parseSamplesCsv,
 } from "../packages/core/src/index";
 import {
+  findNearestBufferSample,
+  computeTwoPointStats,
+  formatDurationSec,
+} from "../packages/charts/src/measure";
+import { layoutCurveLabels, type CurvePolyline } from "../packages/charts/src/labels";
+import {
   configCommands,
   pidCommand,
   pidGroups,
   defaultParams,
   formatDeviceEvent,
+  faultActionHint,
+  inferPauseHint,
   mistFaultLabel,
+  type Snapshot,
 } from "../src/projects/nebulizer";
 import {
   identifyThermalSystem,
@@ -114,12 +123,28 @@ describe("Nebulizer adapter", () => {
     expect(formatDeviceEvent({ type: 1, code: 2, uptime_ms: 1500 })).toContain(
       "正式治疗开始",
     );
+    expect(formatDeviceEvent({ type: 2, code: 6 })).toContain("温度传感器未连接");
     expect(formatDeviceEvent({ type: 2, code: 8 })).toContain("过温");
     expect(formatDeviceEvent({ type: 2, code: 18 })).toContain("出雾口堵塞");
     expect(formatDeviceEvent({ type: 2, code: 19 })).toContain("风机停转/断线");
+    expect(formatDeviceEvent({ type: 1, code: 6 })).toContain("治疗已暂停");
+    expect(formatDeviceEvent({ type: 1, code: 7 })).toContain("治疗已恢复");
     expect(formatDeviceEvent({ type: 3, code: 0xe1 })).toContain("释放控制权");
+    expect(formatDeviceEvent({ type: 4, code: 3 })).toContain("磁铁盖打开");
     expect(mistFaultLabel(0)).toBe("正常");
     expect(mistFaultLabel(9)).toBe("缺水");
+    const mockRuntime = {
+      state: 6,
+      fault: 6,
+      heartbeat: 1,
+      cover: 1,
+      mist_fault: 0,
+      temperatures: [-400, 250, 250, 260],
+    } as unknown as Snapshot["runtime"];
+    expect(faultActionHint(mockRuntime)).toContain("PB11 出口温度");
+    expect(faultActionHint(mockRuntime)).toContain("禁止治疗");
+    expect(inferPauseHint(mockRuntime, 5)).toContain("释放控制权");
+    expect(inferPauseHint({ ...mockRuntime, heartbeat: 0 }, null)).toContain("心跳超时");
   });
   it("encodes signed-width PID fields and validates limits", () => {
     const heat = pidGroups.find((g) => g.id === "heat")!;
@@ -460,5 +485,86 @@ describe("Fan blockage RPM analyzer", () => {
     expect(report.canUseRpmOnly).toBe(false);
     expect(report.direction).toBe("flat");
     expect(report.firmwareSnippet).toContain("APP_FAN_STALL_MIN_RPM");
+  });
+});
+
+describe("Two-point cursor measurement and non-overlapping curve labels", () => {
+  it("computes exact X (dt) and Y (dY, slope, min, max, P-P, avg) stats between two points", () => {
+    const buf = new SampleBuffer(100);
+    // Linear ramp: outlet = 20 + 0.5*t, pot = 30 + 1.0*t, for t = 0..20s
+    for (let t = 0; t <= 20; t++) {
+      buf.push({ time: t, values: { outlet: 20 + 0.5 * t, pot: 30 + t } });
+    }
+    const ch = [
+      { id: "outlet", label: "PB11 · 出口温度", unit: "°C", color: "#3478ed" },
+      { id: "pot", label: "PA5 · 锅壁温度", unit: "°C", color: "#ed9c46" },
+    ];
+    const pA = findNearestBufferSample(buf, 4.1)!;
+    const pB = findNearestBufferSample(buf, 14.2)!;
+    expect(pA.time).toBe(4);
+    expect(pB.time).toBe(14);
+
+    const m = computeTwoPointStats(buf, pA, pB, ch);
+    expect(m.dt).toBe(10);
+    expect(m.sampleCount).toBe(11);
+    expect(m.channels[0].yA).toBeCloseTo(22.0, 5);
+    expect(m.channels[0].yB).toBeCloseTo(27.0, 5);
+    expect(m.channels[0].dy).toBeCloseTo(5.0, 5);
+    expect(m.channels[0].slopePerSec).toBeCloseTo(0.5, 5);
+    expect(m.channels[0].min).toBeCloseTo(22.0, 5);
+    expect(m.channels[0].max).toBeCloseTo(27.0, 5);
+    expect(m.channels[0].peakToPeak).toBeCloseTo(5.0, 5);
+    expect(m.channels[0].avg).toBeCloseTo(24.5, 5);
+    expect(m.channels[1].dy).toBeCloseTo(10.0, 5);
+    expect(m.channels[1].slopePerSec).toBeCloseTo(1.0, 5);
+
+    // Reverse order (B before A) preserves signed negative dt/dy/slope while keeping positive P-P.
+    const rev = computeTwoPointStats(buf, pB, pA, ch);
+    expect(rev.dt).toBe(-10);
+    expect(rev.channels[0].dy).toBeCloseTo(-5.0, 5);
+    expect(rev.channels[0].slopePerSec).toBeCloseTo(0.5, 5);
+    expect(rev.channels[0].peakToPeak).toBeCloseTo(5.0, 5);
+
+    expect(formatDurationSec(126.4)).toBe("126.40 s (2m 6.4s)");
+    expect(formatDurationSec(-12.5)).toBe("-12.50 s");
+  });
+
+  it("places dynamic non-overlapping labels on every visible curve even when curves coincide", () => {
+    const bounds = { left: 64, top: 24, width: 760, height: 300 };
+    // 8 curves lying on the exact same horizontal line y=160 (worst-case overlap test!).
+    const curves: CurvePolyline[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `ch${idx}`,
+      text: `通道 ${idx + 1} · 温度`,
+      color: "#3478ed",
+      width: 96,
+      height: 18,
+      points: Array.from({ length: 40 }, (_, k) => ({
+        x: bounds.left + (k / 39) * bounds.width,
+        y: 160,
+      })),
+    }));
+    const placed = layoutCurveLabels(curves, bounds, { gap: 4 });
+    expect(placed.length).toBe(curves.length);
+
+    // Every label must stay strictly inside bounds and zero pairs may overlap.
+    for (let i = 0; i < placed.length; i++) {
+      const a = placed[i];
+      expect(a.boxX).toBeGreaterThanOrEqual(bounds.left);
+      expect(a.boxX + a.width).toBeLessThanOrEqual(bounds.left + bounds.width);
+      expect(a.boxY).toBeGreaterThanOrEqual(bounds.top);
+      expect(a.boxY + a.height).toBeLessThanOrEqual(bounds.top + bounds.height);
+      for (let j = i + 1; j < placed.length; j++) {
+        const b = placed[j];
+        const overlap =
+          a.boxX < b.boxX + b.width &&
+          a.boxX + a.width > b.boxX &&
+          a.boxY < b.boxY + b.height &&
+          a.boxY + a.height > b.boxY;
+        expect(overlap).toBe(false);
+      }
+    }
+    // Positions must spread dynamically across X (not fixed at a single X coordinate).
+    const uniqueXs = new Set(placed.map((p) => Math.round(p.boxX / 20)));
+    expect(uniqueXs.size).toBeGreaterThanOrEqual(4);
   });
 });

@@ -138,6 +138,34 @@ static void test_no_seq_spam_and_stop_reconciliation(void)
     mist_service_poll();
     assert(status_events == 2);
     assert(sent_count == 2 && sent[1] == MIST_CMD_STOP);
+
+    /* Closed-loop START reconciliation: unexpected mist stop while desired=true & no fault/lock. */
+    reset();
+    simulated_status.online = true;
+    simulated_status.running = false;
+    assert(mist_service_set_desired(true, MIST_LEVEL_UI_MID) == 0);
+    mist_service_process_tx();
+    client_busy = false;
+    mist_service_process_tx();
+    assert(sent_count == 2 && sent[0] == MIST_CMD_SET_LEVEL && sent[1] == MIST_CMD_START);
+    client_busy = false;
+    /* Before cooldown expires, poll may send GET_STATUS but must NOT re-launch START (sweep takes ~1.6s). */
+    test_runtime_ms = APP_MIST_RESTART_COOLDOWN_MS - 1U;
+    mist_service_poll();
+    assert(sent_count == 3 && sent[2] == MIST_CMD_GET_STATUS);
+    client_busy = false;
+    /* If safety_locked or low_water, must NOT restart even after cooldown. */
+    test_runtime_ms = APP_MIST_RESTART_COOLDOWN_MS;
+    simulated_status.safety_locked = true;
+    mist_service_poll();
+    assert(sent_count == 3);
+    /* Once clear & unlocked, unexpected stop triggers SET_LEVEL + START re-launch. */
+    simulated_status.safety_locked = false;
+    mist_service_poll();
+    assert(sent_count == 4 && sent[3] == MIST_CMD_SET_LEVEL);
+    client_busy = false;
+    mist_service_process_tx();
+    assert(sent_count == 5 && sent[4] == MIST_CMD_START);
 }
 
 int main(void)

@@ -174,6 +174,48 @@ async function main() {
       path: path.join(root, "test-results/desktop-samples.png"),
       fullPage: true,
     });
+    const beforeBox = await page.locator(".wb-chart canvas").boundingBox();
+    await page.getByTestId("chart-fullscreen-btn").click();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator(".chart-panel.fullscreen").count(), 1);
+    const fsBox = await page.locator(".wb-chart canvas").boundingBox();
+    assert.ok(fsBox.width > beforeBox.width && fsBox.height > beforeBox.height);
+    await page.getByTestId("chart-fullscreen-btn").click();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator(".chart-panel.fullscreen").count(), 0);
+    const totalLegend = await page.locator(".wb-chart-legend button").count();
+    await page.getByTestId("chart-toggle-all-btn").click();
+    assert.equal(
+      await page.locator(".wb-chart-legend button.hidden-series").count(),
+      totalLegend,
+    );
+    assert.equal(
+      await page.getByTestId("chart-toggle-all-btn").textContent(),
+      "显示全部曲线",
+    );
+    await page.getByTestId("chart-toggle-all-btn").click();
+    assert.equal(
+      await page.locator(".wb-chart-legend button.hidden-series").count(),
+      0,
+    );
+    assert.equal(
+      await page.getByTestId("chart-toggle-all-btn").textContent(),
+      "关闭全部曲线",
+    );
+    await page.getByTestId("chart-measure-btn").click();
+    const plotBox = await page.locator(".wb-chart canvas").boundingBox();
+    await page.mouse.click(plotBox.x + plotBox.width * 0.3, plotBox.y + plotBox.height * 0.5);
+    await page.mouse.click(plotBox.x + plotBox.width * 0.75, plotBox.y + plotBox.height * 0.5);
+    await page.getByTestId("chart-measure-dt").waitFor();
+    const dtText = await page.getByTestId("chart-measure-dt").textContent();
+    assert.ok(dtText && dtText.includes("横轴 Δt ="), `Unexpected dtText: ${dtText}`);
+    assert.ok((await page.locator(".wb-measure-table tbody tr").count()) >= 1);
+    await page.screenshot({
+      path: path.join(root, "test-results/desktop-measure-labels.png"),
+      fullPage: true,
+    });
+    await page.getByTestId("chart-measure-btn").click();
+    assert.equal(await page.locator("[data-testid=chart-measure-panel]").count(), 0);
     await page.getByTestId("nav-autotune").click();
     await page.getByRole("button", { name: "分析当前曲线" }).click();
     await page.getByRole("heading", { name: "辨识结果与极速无超调推荐参数" }).waitFor();

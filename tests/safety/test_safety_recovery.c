@@ -119,25 +119,38 @@ static void test_cover_alone_requires_manual_resume(void)
 static void test_qualified_water_pauses_and_resumes(void)
 {
     reset();
-    mist_water_filter_t filter={0};
-    current.mist.low_water=mist_water_filter_report(&filter,true,test_runtime_ms);
+    mist_water_filter_t filter = {0};
+    const uint32_t low_ms = APP_MIST_LOW_WATER_CONFIRM_MS;
+    const uint32_t ok_ms = APP_MIST_WATER_RESTORE_MS;
+    current.mist.low_water = mist_water_filter_report(&filter, true, test_runtime_ms);
     assert(!safety_service_poll().pause_requested);
-    test_runtime_ms=19999;
-    current.mist.low_water=mist_water_filter_report(&filter,true,test_runtime_ms);
+    test_runtime_ms = low_ms - 1U;
+    current.mist.low_water = mist_water_filter_report(&filter, true, test_runtime_ms);
     assert(!safety_service_poll().pause_requested);
-    test_runtime_ms=20000;
-    current.mist.low_water=mist_water_filter_report(&filter,true,test_runtime_ms);
-    assert(safety_service_poll().pause_requested);
-    current.state=TREATMENT_STATE_PAUSED;
-    current.mist.low_water=mist_water_filter_report(&filter,false,test_runtime_ms);
+    test_runtime_ms = low_ms;
+    current.mist.low_water = mist_water_filter_report(&filter, true, test_runtime_ms);
+    struct safety_result r = safety_service_poll();
+    assert(r.pause_requested && r.pause_reason == SAFETY_PAUSE_MIST_LOW_WATER);
+    current.state = TREATMENT_STATE_PAUSED;
+    current.mist.low_water = mist_water_filter_report(&filter, false, test_runtime_ms);
     assert(!safety_service_poll().resume_requested);
-    test_runtime_ms=24999;
-    current.mist.low_water=mist_water_filter_report(&filter,false,test_runtime_ms);
+    test_runtime_ms = low_ms + ok_ms - 1U;
+    current.mist.low_water = mist_water_filter_report(&filter, false, test_runtime_ms);
     assert(!safety_service_poll().resume_requested);
-    test_runtime_ms=25000;
-    current.mist.low_water=mist_water_filter_report(&filter,false,test_runtime_ms);
+    test_runtime_ms = low_ms + ok_ms;
+    current.mist.low_water = mist_water_filter_report(&filter, false, test_runtime_ms);
     assert(safety_service_poll().resume_requested);
-    assert(current.remaining_sec==123);
+    assert(current.remaining_sec == 123);
+
+    /* Verify pause_reason classification for heartbeat timeout and cover open. */
+    reset();
+    heartbeat = false;
+    r = safety_service_poll();
+    assert(r.pause_requested && r.pause_reason == SAFETY_PAUSE_HEARTBEAT_TIMEOUT);
+    reset();
+    cover(false);
+    r = safety_service_poll();
+    assert(r.pause_requested && r.pause_reason == SAFETY_PAUSE_COVER_OPEN);
 }
 
 static void test_keep_warm_and_done_safety_fixes(void)
@@ -203,10 +216,10 @@ static void test_fan_stall_and_rpm_blockage_protection(void)
     assert(safety_service_poll().fault == FAULT_FAN_STALL);
     assert(stops > 0);
 
-    /* 2. Eye-cup normal RPM across LOW/MID/HIGH never false-alarms. */
+    /* 2. Hot-mist & dry eye-cup normal RPM across LOW/MID/HIGH never false-alarms. */
     reset();
     const uint8_t pwms[3] = { FAN_LEVEL_LOW_PERCENT, FAN_LEVEL_MID_PERCENT, FAN_LEVEL_HIGH_PERCENT };
-    const uint16_t eye_rpms[3] = { 3310U, 3817U, 4275U };
+    const uint16_t eye_rpms[3] = { 3360U, 3875U, 4305U };
     uint32_t t = 0;
     for (int i = 0; i < 3; ++i) {
         current.fan_diag.output_percent = pwms[i];
@@ -218,7 +231,7 @@ static void test_fan_stall_and_rpm_blockage_protection(void)
         }
     }
 
-    /* 3. Blocked RPM at MID (4189 >= 4058) triggers FAULT_OUTLET_BLOCKED after 5s startup blank + 6s debounce. */
+    /* 3. Blocked RPM at MID (4189 >= 4125) triggers FAULT_OUTLET_BLOCKED after 5s startup blank + 8s debounce. */
     reset();
     current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
     current.sensors.fan_rpm = 4189U;
@@ -233,7 +246,7 @@ static void test_fan_stall_and_rpm_blockage_protection(void)
     /* 4. Downshift coast-down (40% -> 35%) is blanked for 5s and does not false-alarm. */
     reset();
     current.fan_diag.output_percent = FAN_LEVEL_HIGH_PERCENT;
-    current.sensors.fan_rpm = 4275U;
+    current.sensors.fan_rpm = 4300U;
     for (uint32_t ms = 0; ms <= 8000; ms += 100) {
         test_runtime_ms = ms;
         assert(safety_service_poll().fault == FAULT_NONE);
@@ -241,24 +254,50 @@ static void test_fan_stall_and_rpm_blockage_protection(void)
     current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
     for (uint32_t dt = 0; dt < 4500; dt += 100) {
         test_runtime_ms = 8100 + dt;
-        current.sensors.fan_rpm = 4150U; /* Still coasting above MID threshold 4058 */
+        current.sensors.fan_rpm = 4180U; /* Still coasting above MID threshold 4125 */
         assert(safety_service_poll().fault == FAULT_NONE);
     }
-    current.sensors.fan_rpm = 3816U; /* Settled at MID eye-cup RPM */
+    current.sensors.fan_rpm = 3865U; /* Settled at MID hot-mist eye-cup RPM */
     for (uint32_t dt = 4500; dt <= 15000; dt += 100) {
         test_runtime_ms = 8100 + dt;
         assert(safety_service_poll().fault == FAULT_NONE);
     }
 
-    /* 5. Dynamic fan_boost interpolation (45% -> threshold 5075 RPM). */
+    /* 5. Active fan_boost over-temp cooling sawtooth (from 12144.csv) must NEVER false-alarm. */
+    reset();
+    for (uint32_t s = 0; s < 30; ++s) {
+        current.fan_diag.output_percent = (s % 2U == 0U) ? 36U : 40U;
+        current.fan_diag.boost_permille = (uint16_t)((current.fan_diag.output_percent - 35U) * 10U);
+        current.sensors.fan_rpm = 4265U; /* Coasting high during boost oscillation */
+        for (uint32_t sub = 0; sub < 1000; sub += 100) {
+            test_runtime_ms = s * 1000U + sub;
+            assert(safety_service_poll().fault == FAULT_NONE);
+        }
+    }
+    /* After boost finishes back to 35%, 5s blanking protects coast-down before steady eye-cup RPM. */
+    current.fan_diag.output_percent = FAN_LEVEL_MID_PERCENT;
+    current.fan_diag.boost_permille = 0U;
+    for (uint32_t dt = 0; dt < 4500; dt += 100) {
+        test_runtime_ms = 30000U + dt;
+        current.sensors.fan_rpm = 4190U;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+    current.sensors.fan_rpm = 3865U;
+    for (uint32_t dt = 4500; dt <= 15000; dt += 100) {
+        test_runtime_ms = 30000U + dt;
+        assert(safety_service_poll().fault == FAULT_NONE);
+    }
+
+    /* 6. Unboosted high-PWM interpolation (45% -> threshold 5140 RPM) still catches real blockage. */
     reset();
     current.fan_diag.output_percent = 45U;
-    current.sensors.fan_rpm = 4800U;
+    current.fan_diag.boost_permille = 0U;
+    current.sensors.fan_rpm = 4850U;
     for (uint32_t ms = 0; ms <= 15000; ms += 100) {
         test_runtime_ms = ms;
         assert(safety_service_poll().fault == FAULT_NONE);
     }
-    current.sensors.fan_rpm = 5150U;
+    current.sensors.fan_rpm = 5200U;
     for (uint32_t dt = 100; dt < APP_FAN_BLOCK_RPM_DEBOUNCE_MS; dt += 100) {
         test_runtime_ms = 15000 + dt;
         assert(safety_service_poll().fault == FAULT_NONE);
@@ -266,7 +305,7 @@ static void test_fan_stall_and_rpm_blockage_protection(void)
     test_runtime_ms = 15000 + APP_FAN_BLOCK_RPM_DEBOUNCE_MS + 100;
     assert(safety_service_poll().fault == FAULT_OUTLET_BLOCKED);
 
-    /* 6. Maintenance mode bypasses stall/blockage so guided RPM calibration can run uninterrupted. */
+    /* 7. Maintenance mode bypasses stall/blockage so guided RPM calibration can run uninterrupted. */
     reset();
     current.maintenance.active = true;
     current.fan_diag.output_percent = FAN_LEVEL_HIGH_PERCENT;
@@ -331,6 +370,12 @@ static void test_thermal_backup_water_blockage(void)
         current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = (int16_t)(160 + (s * 260) / 150);
         assert(safety_service_poll().fault == FAULT_NONE);
     }
+    /* 3. Disconnected outlet NTC reading -40.0C must trigger FAULT_SENSOR_NTC_OPEN (never FAULT_OUTLET_BLOCKED). */
+    reset();
+    current.state = TREATMENT_STATE_READY;
+    current.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = -400;
+    assert(safety_service_poll().fault == FAULT_SENSOR_NTC_OPEN);
+    assert(stops > 0);
 }
 
 int main(void)

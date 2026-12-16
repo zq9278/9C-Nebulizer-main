@@ -21,6 +21,8 @@ import {
   phases,
   levelLabels,
   faultLabel,
+  faultActionHint,
+  inferPauseHint,
   mistFaultLabel,
 } from "../../projects/nebulizer";
 import { Panel, Badge, errorMessage } from "../../components/ui";
@@ -35,12 +37,15 @@ export function ControlBar() {
       control: !!state.snapshot?.control,
       owner: state.snapshot?.owner ?? 0,
       warm: state.warm,
+      runState: state.snapshot?.runtime.state ?? 0,
+      fault: state.snapshot?.runtime.fault ?? 0,
     }),
     shallowEqual,
   );
   const m = useParameters(),
     [error, setError] = useState("");
   const control = canControl(s);
+  const isPaused = s.runState === 6 && s.fault === 0;
   async function act(fn: () => Promise<unknown>) {
     setError("");
     try {
@@ -73,7 +78,11 @@ export function ControlBar() {
             交还设备屏
           </button>
         )}
-        <button className="primary" disabled={!control} onClick={() => act(m.start)}>
+        <button
+          className={!isPaused ? "primary" : undefined}
+          disabled={!control}
+          onClick={() => act(m.start)}
+        >
           <Play size={16} />
           开始治疗
         </button>
@@ -85,11 +94,12 @@ export function ControlBar() {
           暂停
         </button>
         <button
+          className={isPaused ? "primary" : undefined}
           disabled={!control}
           onClick={() => act(() => batch([cmd(0x22)]))}
         >
           <Play size={16} />
-          恢复
+          继续 / 恢复
         </button>
         <button
           disabled={!control}
@@ -125,19 +135,32 @@ export function ControlBar() {
   );
 }
 export function Monitor() {
-  const { connected, fresh, runtime: r } = useWorkbenchSelector(
+  const { connected, fresh, runtime: r, pauseReason } = useWorkbenchSelector(
     (state) => ({
       connected: state.connected,
       fresh: state.fresh,
       runtime: state.snapshot?.runtime ?? null,
+      pauseReason: state.pauseReason,
     }),
     shallowEqual,
   );
+  const formatTempCard = (deciC: number | undefined) => {
+    if (deciC === undefined) return { value: "—", unit: "°C", warn: false };
+    if (deciC <= -100) return { value: "未连接", unit: "", warn: true };
+    if (deciC >= 990) return { value: "短路", unit: "", warn: true };
+    return { value: (deciC / 10).toFixed(1), unit: "°C", warn: false };
+  };
+  const outletCard = formatTempCard(r?.temperatures[0]);
+  const kettleCard = formatTempCard(r?.temperatures[3]);
+  const potBottomCard = formatTempCard(r?.temperatures[1]);
+  const faultBanner = r ? faultActionHint(r) : null;
+  const pauseHint = r ? inferPauseHint(r, pauseReason) : null;
   const statCards = [
     {
       title: "出口温度",
-      value: r ? (r.temperatures[0] / 10).toFixed(1) : "—",
-      unit: "°C",
+      value: outletCard.value,
+      unit: outletCard.unit,
+      warn: outletCard.warn,
       pin:
         r && r.heat_target
           ? `PB11 · 目标 ${(r.heat_target / 10).toFixed(1)}°C`
@@ -147,8 +170,9 @@ export function Monitor() {
     },
     {
       title: "锅壁温度（加热源）",
-      value: r ? (r.temperatures[3] / 10).toFixed(1) : "—",
-      unit: "°C",
+      value: kettleCard.value,
+      unit: kettleCard.unit,
+      warn: kettleCard.warn,
       pin:
         r && r.pot_target
           ? `PA5 · 目标 ${(r.pot_target / 10).toFixed(1)}°C`
@@ -158,8 +182,9 @@ export function Monitor() {
     },
     {
       title: "锅底温度",
-      value: r ? (r.temperatures[1] / 10).toFixed(1) : "—",
-      unit: "°C",
+      value: potBottomCard.value,
+      unit: potBottomCard.unit,
+      warn: potBottomCard.warn,
       pin: "PB10",
       icon: Thermometer,
       color: "blue",
@@ -168,6 +193,7 @@ export function Monitor() {
       title: "加热输出",
       value: r ? (r.heat_output / 10).toFixed(1) : "—",
       unit: "%",
+      warn: false,
       pin: r ? phases[r.phase] || "串级控温" : "串级控温",
       icon: Activity,
       color: "purple",
@@ -176,6 +202,7 @@ export function Monitor() {
       title: "风机输出 / 转速",
       value: r ? String(r.fan_output) : "—",
       unit: "%",
+      warn: false,
       pin: r
         ? `PA4 · ${r.fan_rpm ?? 0} RPM · 基础 ${r.fan_base}%`
         : "PA4 测速 · 风机辅助 PID",
@@ -185,6 +212,7 @@ export function Monitor() {
   ];
   return (
     <div className="page-stack">
+      {faultBanner && <div className="error-banner">{faultBanner}</div>}
       <div className="stat-grid">
         {statCards.map((c) => (
           <div className={"stat-card " + c.color} key={c.title}>
@@ -192,9 +220,9 @@ export function Monitor() {
               {c.title}
               <c.icon size={17} />
             </div>
-            <div className="stat-value">
+            <div className={"stat-value" + (c.warn ? " error-text" : "")}>
               {c.value}
-              <small>{c.unit}</small>
+              {c.unit && <small>{c.unit}</small>}
             </div>
             <div className="stat-pin">
               {c.pin}
@@ -225,7 +253,9 @@ export function Monitor() {
                 {r ? states[r.state] || `未知状态 ${r.state}` : "等待连接"}
               </strong>
               <p>
-                {r ? phases[r.phase] || "未知阶段" : "连接设备后读取运行状态"}
+                {r
+                  ? pauseHint || phases[r.phase] || "未知阶段"
+                  : "连接设备后读取运行状态"}
               </p>
             </div>
           </div>
@@ -273,6 +303,16 @@ export function Monitor() {
             <dd className={r?.mist_fault === 9 ? "error-text" : ""}>
               {r ? (r.mist_fault === 9 ? "缺水" : "正常") : "—"}
             </dd>
+            <dt>控制端心跳</dt>
+            <dd className={r && !r.heartbeat ? "error-text" : ""}>
+              {r ? (r.heartbeat ? "正常" : "超时") : "—"}
+            </dd>
+            {pauseHint && (
+              <>
+                <dt>暂停原因</dt>
+                <dd className="error-text">{pauseHint}</dd>
+              </>
+            )}
           </dl>
         </Panel>
       </div>
@@ -291,8 +331,14 @@ export function Monitor() {
             ],
             [
               "PB12 保护温度",
-              r ? `${(r.temperatures[2] / 10).toFixed(1)} °C` : "—",
-              !!(r && r.temperatures[2] >= 580),
+              r
+                ? r.temperatures[2] <= -100
+                  ? "未连接"
+                  : r.temperatures[2] >= 990
+                    ? "短路"
+                    : `${(r.temperatures[2] / 10).toFixed(1)} °C`
+                : "—",
+              !!(r && (r.temperatures[2] >= 580 || r.temperatures[2] <= -100 || r.temperatures[2] >= 990)),
             ],
             ["ADC 原始值 (PB11/PB10/PB12/PA5)", r ? r.adc.join(" / ") : "—", false],
             [

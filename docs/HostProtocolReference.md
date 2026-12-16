@@ -93,7 +93,7 @@
 | `HOST_FRAME_TYPE_ACK` | `0x02` | 主控 -> 上位机 | 成功确认 |
 | `HOST_FRAME_TYPE_NACK` | `0x03` | 主控 -> 上位机 | 失败确认 |
 | `HOST_FRAME_TYPE_STATUS` | `0x04` | 主控 -> 上位机 | 简版状态 |
-| `HOST_FRAME_TYPE_EVENT` | `0x05` | 主控 -> 上位机 | 预热、正式治疗和保温事件 |
+| `HOST_FRAME_TYPE_EVENT` | `0x05` | 主控 -> 上位机 | 预热、正式治疗、暂停/恢复和保温事件（`0x01..0x07`） |
 | `HOST_FRAME_TYPE_CONFIG` | `0x06` | 主控 -> 上位机 | 配置快照 |
 | `HOST_FRAME_TYPE_PID` | `0x07` | 主控 -> 上位机 | PID 参数 |
 | `HOST_FRAME_TYPE_RUNTIME` | `0x08` | 主控 -> 上位机 | 完整运行时快照 |
@@ -491,8 +491,9 @@ PA5限制：
 
 ### 9.5 `CLEAR_FAULT`
 
-只要当前存在非零故障码，`CLEAR_FAULT` 就会清除故障并把系统带回 `READY`。
-如果实际故障条件仍然存在，安全任务会再次触发对应故障。
+- **出雾口堵塞恢复（`FAULT_OUTLET_BLOCKED = 18`）**：当治疗或预热运行中触发出雾口堵塞故障时，剩余治疗时间 `remaining_sec` 保持冻结；用户排水/清理后发送 `CLEAR_FAULT (0x26)`，主控清除故障码并**进入当前治疗暂停态 `PAUSED (6)`**（所有执行器保持关闭，主动推送 `STATUS`、`RUNTIME` 及 `HOST_TREATMENT_EVT_PAUSED = 0x06`），等待用户点击「继续 / 恢复」（`HOST_CMD_RESUME = 0x22`）继续剩余疗程，或点击「停止」（`HOST_CMD_STOP = 0x23`）结束疗程。
+- **其他故障恢复**：只要传感器实时检测无断路/短路，且当前存在非零故障码，`CLEAR_FAULT` 会清除故障并根据 `keep_warm_enabled` 回到 `KEEP_WARM` 或 `READY`；若实时 NTC 仍未连接/短路，则直接 `NACK` 返回 `0x46 / 0x47`。
+- 如果实际故障条件仍然存在，恢复运行后安全任务会再次触发对应保护。
 
 ## 10. 查询类返回数据帧详解
 
@@ -704,6 +705,8 @@ PA5限制：
 | `0x43` | 雾化板报缺水，禁止启动 |
 | `0x44` | 雾化板离线，禁止启动 |
 | `0x45` | 雾化板安全锁定，禁止启动 |
+| `0x46` | 温度传感器未连接（NTC 断路或 PB11/PB12/PA5 `<= -10.0°C`），禁止启动/恢复/清故障 |
+| `0x47` | 温度传感器短路（NTC 短路），禁止启动/恢复/清故障 |
 
 ### 11.3 故障码
 
@@ -717,7 +720,7 @@ PA5限制：
 | `3` | `FAULT_UART_INIT_FAILED` |
 | `4` | `FAULT_PWM_INIT_FAILED` |
 | `5` | `FAULT_TIMER_INIT_FAILED` |
-| `6` | `FAULT_SENSOR_NTC_OPEN` |
+| `6` | `FAULT_SENSOR_NTC_OPEN`（温度传感器未连接/断路：PB11/PB12/PA5 断路或读数 `<= -10.0°C` 时立即进入故障并禁止冷/热治疗；UI 应弹窗提示“温度传感器未连接，请检查传感器接口”，插回后再清故障） |
 | `7` | `FAULT_SENSOR_NTC_SHORT` |
 | `8` | `FAULT_OVER_TEMP` |
 | `9` | `FAULT_LIQUID_EMPTY` |
@@ -729,7 +732,7 @@ PA5限制：
 | `15` | `FAULT_STORAGE_ERROR` |
 | `16` | `FAULT_OUTLET1_OVER_TEMP` |
 | `17` | `FAULT_KETTLE_OVER_TEMP` |
-| `18` | `FAULT_OUTLET_BLOCKED`（出雾口堵塞：PA4 转速飙升 6s 或热力学堵水兜底 20s 触发，已自动停热/停雾/停风；UI 应弹窗提示“请清理出雾口积水/堵塞”并引导清故障恢复） |
+| `18` | `FAULT_OUTLET_BLOCKED`（出雾口堵塞：PA4 转速越限持续 8s（已适配热雾上漂并屏蔽切档与 `fan_boost` 降温加速期）或热力学堵水兜底 20s 触发，已自动停热/停雾/停风；UI 应弹窗提示“请清理出雾口积水/堵塞”并引导清故障恢复） |
 | `19` | `FAULT_FAN_STALL`（风机停转/断线：开风后 PA4 转速 `< 300 RPM` 持续 3s，已自动停机；UI 应弹窗提示“风机异常/停转”） |
 
 雾化板故障码当前重点值：
@@ -766,8 +769,9 @@ PA5限制：
 
 当前实现中的主动上报主要有两种：
 
-- 周期遥测：`STATUS` 每 `500 ms`
+- 周期遥测：`STATUS` 每 `500 ms`（上位机应始终以 `STATUS.state` 实时刷新运行/暂停/故障画面，避免漏事件导致状态不同步）
 - 状态变化快照：状态切换、雾化状态变化时会发送 `STATUS` 和 `RUNTIME`
+- 主动治疗事件：`HOST_FRAME_TYPE_EVENT (0x05)`，其中 `0x06 = TREATMENT_PAUSED`（进入暂停，含手动/开盖/缺水/心跳超时/调试释放）、`0x07 = TREATMENT_RESUMED`（从暂停恢复正式治疗）
 
 因此上位机不要假设所有数据都只来自查询命令。
 

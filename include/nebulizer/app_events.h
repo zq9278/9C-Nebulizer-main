@@ -50,6 +50,7 @@ typedef struct {
 		fault_code_t fault;
 		mist_board_status_t mist_status;
 		uint32_t sensor_sequence;
+		uint8_t pause_reason;
 	} data;
 } app_event_t;
 

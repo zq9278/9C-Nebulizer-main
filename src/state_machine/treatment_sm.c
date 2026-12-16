@@ -2,6 +2,7 @@
 
 #include <nebulizer/app_config.h>
 #include <platform/board_ids.h>
+#include <platform/util.h>
 
 /* 判断一个状态是否属于真正的治疗运行态。 */
 static bool treatment_sm_running(treatment_state_t state)
@@ -11,13 +12,34 @@ static bool treatment_sm_running(treatment_state_t state)
 	       (state == TREATMENT_STATE_RUNNING_COLD);
 }
 
+static bool treatment_sm_ntc_ok(const sensor_snapshot_t *sensors)
+{
+	static const enum board_ntc_id safety_ntcs[] = {
+		BOARD_NTC_OUTLET1,
+		BOARD_NTC_OUTLET2,
+		BOARD_NTC_KETTLE,
+	};
+
+	for (size_t idx = 0U; idx < ARRAY_SIZE(safety_ntcs); ++idx) {
+		size_t i = safety_ntcs[idx];
+
+		if (sensors->ntc_open[i] || sensors->ntc_short[i] ||
+		    (sensors->ntc_deci_c[i] <= APP_NTC_OPEN_TEMP_DECI_C)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static bool treatment_sm_interlocks_ok(const telemetry_status_t *status)
 {
 	return status->mist.online &&
 	       (status->fault == FAULT_NONE) &&
 	       !status->mist.low_water &&
 	       !status->mist.safety_locked &&
-	       status->sensors.cover_closed;
+	       status->sensors.cover_closed &&
+	       treatment_sm_ntc_ok(&status->sensors);
 }
 
 static bool treatment_sm_preheat_ready(const telemetry_status_t *status)
@@ -126,6 +148,11 @@ treatment_state_t treatment_sm_handle_event(treatment_state_t current,
 
 	case APP_EVT_FAULT_CLEAR:
 		if ((current == TREATMENT_STATE_FAULT) || (status->fault != FAULT_NONE)) {
+			/* 出雾口堵塞清除故障后停在当前治疗暂停态（保留剩余时间），等待用户手动点击继续。 */
+			if ((status->fault == FAULT_OUTLET_BLOCKED) &&
+			    (status->remaining_sec > 0U)) {
+				return TREATMENT_STATE_PAUSED;
+			}
 			return status->config.keep_warm_enabled ?
 				TREATMENT_STATE_KEEP_WARM : TREATMENT_STATE_READY;
 		}

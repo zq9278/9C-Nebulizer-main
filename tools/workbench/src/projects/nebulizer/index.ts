@@ -88,7 +88,32 @@ export const treatmentEvents: Record<number, string> = {
   3: "治疗完成",
   4: "保温开始",
   5: "保温结束",
+  6: "治疗已暂停",
+  7: "治疗已恢复",
 };
+export const pauseReasons: Record<number, string> = {
+  1: "手动暂停",
+  2: "控制端心跳超时",
+  3: "磁铁盖打开（合盖后需手动恢复）",
+  4: "雾化板缺水",
+  5: "PC 释放控制权 / 租约超时",
+  6: "出雾口堵塞已清除（等待点击继续）",
+};
+export function pauseReasonLabel(code: number | null | undefined): string {
+  if (!code) return "";
+  return pauseReasons[code] ?? `暂停原因 ${code}`;
+}
+export function inferPauseHint(
+  runtime: Snapshot["runtime"],
+  recordedReason: number | null,
+): string | null {
+  if (runtime.state !== 6) return null;
+  if (!runtime.heartbeat) return "控制端心跳超时";
+  if (!runtime.cover) return "磁铁盖打开（合盖后需手动恢复）";
+  if (runtime.mist_fault === 9) return "雾化板缺水（补水后可自动恢复）";
+  if (recordedReason) return pauseReasonLabel(recordedReason);
+  return "手动暂停 / 曾触发安全暂停（可点击「恢复」继续）";
+}
 export const faults = [
   "正常",
   "初始化失败",
@@ -96,8 +121,8 @@ export const faults = [
   "UART 初始化失败",
   "PWM 初始化失败",
   "定时器初始化失败",
-  "NTC 断路",
-  "NTC 短路",
+  "温度传感器未连接（NTC 断路）",
+  "温度传感器短路（NTC 短路）",
   "过温",
   "缺水",
   "开盖",
@@ -113,6 +138,34 @@ export const faults = [
 ];
 export function faultLabel(code: number): string {
   return faults[code] ?? `故障 ${code}`;
+}
+export function disconnectedNtcLabels(runtime: Snapshot["runtime"]): string[] {
+  const temps = runtime.temperatures ?? [];
+  const list: string[] = [];
+  if (temps[0] !== undefined && temps[0] <= -100) list.push("PB11 出口温度");
+  if (temps[2] !== undefined && temps[2] <= -100) list.push("PB12 保护温度");
+  if (temps[3] !== undefined && temps[3] <= -100) list.push("PA5 锅壁温度");
+  return list;
+}
+export function faultActionHint(runtime: Snapshot["runtime"]): string | null {
+  const missing = disconnectedNtcLabels(runtime);
+  if (runtime.fault === 6 || missing.length > 0) {
+    const channelsText = missing.length > 0 ? missing.join("、") : "NTC 断路";
+    return `温度传感器未连接（${channelsText}），已禁止治疗。请插好温度传感器后点击「清除故障」。`;
+  }
+  if (runtime.fault === 7) {
+    return "检测到温度传感器短路（NTC 短路），已禁止治疗，请检查传感器线束后点击「清除故障」。";
+  }
+  if (runtime.fault === 18) {
+    return "检测到出雾口堵塞，已自动停热/停雾/停风并保留剩余时间。请清理积水或异物后点击「清除故障」，设备将停在暂停状态等待点击「继续 / 恢复」。";
+  }
+  if (runtime.fault === 19) {
+    return "检测到风机停转或测速线断线（PA4 无转速），已自动停机，请检查 4 线风扇接口。";
+  }
+  if (runtime.fault) {
+    return `设备处于故障保护状态：${faultLabel(runtime.fault)}（故障码 ${runtime.fault}），排除原因后点击「清除故障」恢复。`;
+  }
+  return null;
 }
 export function mistFaultLabel(code: number): string {
   if (code === 0) return "正常";
@@ -138,6 +191,9 @@ export function formatDeviceEvent(data: {
   }
   if (data.type === 3) {
     return `调试会话 · 释放控制权${timeSuffix}`;
+  }
+  if (data.type === 4) {
+    return `暂停原因 · ${pauseReasonLabel(code) || `代码 ${code}`}${timeSuffix}`;
   }
   return `设备事件 · 类型 ${data.type ?? 0} 代码 ${code}${timeSuffix}`;
 }

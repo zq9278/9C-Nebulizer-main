@@ -46,8 +46,17 @@ int main(void)
         assert(ntc_convert_from_raw_for_channel(ch, 8, 4095, 10000).short_circuit);
         assert(ntc_convert_from_raw_for_channel(ch, 4087, 4095, 10000).open_circuit);
         assert(!ntc_convert_from_raw_for_channel(ch, 9, 4095, 10000).short_circuit);
-        assert(!ntc_convert_from_raw_for_channel(ch, 4086, 4095, 10000).open_circuit);
+        /* Open-circuit blind zone beyond each table's cold floor must flag open_circuit (never clamp to -40C/-10C). */
+        struct ntc_convert_result hi = ntc_convert_from_raw_for_channel(ch, 4086, 4095, 10000);
+        assert(hi.open_circuit && hi.temp_deci_c == -999);
     }
+    /* Outlet 3435 table: raw=3903 is valid -40.0C edge; raw=3904 (>203.36k) must flag open_circuit. */
+    assert(!ntc_convert_from_raw_for_channel(BOARD_NTC_OUTLET1, 3903, 4095, 10000).open_circuit);
+    assert(ntc_convert_from_raw_for_channel(BOARD_NTC_OUTLET1, 3904, 4095, 10000).open_circuit);
+    assert(ntc_convert_from_raw_for_channel(BOARD_NTC_OUTLET2, 3950, 4095, 10000).open_circuit);
+    /* Kettle default table: raw=3494 is valid -9.9C edge; raw=3495 (>58.245k) must flag open_circuit. */
+    assert(!ntc_convert_from_raw_for_channel(BOARD_NTC_KETTLE, 3494, 4095, 10000).open_circuit);
+    assert(ntc_convert_from_raw_for_channel(BOARD_NTC_KETTLE, 3495, 4095, 10000).open_circuit);
     /* 12-bit midscale cannot represent exactly half of 4095. */
     assert(abs(ntc_convert_from_raw_for_channel(BOARD_NTC_OUTLET1, 2048, 4095, 10000).temp_deci_c - 250) <= 1);
     assert(abs(ntc_convert_from_raw_for_channel(BOARD_NTC_OUTLET2, 2048, 4095, 10000).temp_deci_c - 250) <= 1);

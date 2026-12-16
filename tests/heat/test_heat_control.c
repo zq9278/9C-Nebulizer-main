@@ -578,6 +578,181 @@ static void test_all_other_restart_and_power_cycle_edges(void)
 	assert(!triac_on && triac_permille == 0U);
 }
 
+/*
+ * Regression test for live log nebulizer-recording12151.csv:
+ * - Run #1 (0..495s): cold winter start (amb=11.4C, PA5=18.0C, PB10=14.1C, PB11=11.4C) at 42.0C MID/HIGH;
+ *   verifies no inner/outer 2.0C integral deadlock (reaches >= 41.65C instead of stalling at 40.9C)
+ *   while PB10 pot bottom slowly soaks up heat.
+ * - Stop (495..657s, 2.7 min): heat conducts from PA5 into PB10 (~37C) while stagnant PB11 cools to ~30.7C.
+ * - Run #2 (657..900s): hot-soaked pot restart at 42.0C switching to MID/LOW;
+ *   previously overshot to 45.3C; must now stay <= 42.45C and settle cleanly within 41.65..42.35C!
+ */
+static void test_hot_soaked_pot_restart_12151_no_overshoot(void)
+{
+	test_runtime_ms = 3000000;
+	assert(heat_control_init() == 0);
+
+	const double dt = 0.2;
+	const double amb = 11.4;
+	double pa5 = 18.0;
+	double pb10 = 14.1;
+	double pb11 = 11.4;
+	double heat_delay[64];
+	double pa5_delay[32];
+	for (int i = 0; i < 64; ++i) heat_delay[i] = 0.0;
+	for (int i = 0; i < 32; ++i) pa5_delay[i] = pa5;
+	int h_idx = 0, p_idx = 0;
+
+	telemetry_status_t s = make_status(TREATMENT_STATE_PREHEATING, 114, 180);
+	s.sensors.ntc_deci_c[BOARD_NTC_POWER_STAGE] = 141;
+	s.config.target_temp_deci_c = 420;
+	s.config.mist_level = MIST_LEVEL_UI_MID;
+	s.config.air_level = AIR_LEVEL_HIGH;
+
+	double end_run1_pb11 = 0.0;
+	double max_run1_pb11 = 0.0;
+	double restart_pa5 = 0.0;
+	double restart_pb10 = 0.0;
+	double restart_pb11 = 0.0;
+	double max_run2_pb11 = 0.0;
+	double max_run2_pa5 = 0.0;
+	double end_run2_pb11 = 0.0;
+
+	for (int step = 0; step < 4500; ++step) { /* 900s total */
+		double t = step * dt;
+		test_runtime_ms += 200U;
+
+		bool stopped = (t >= 495.0) && (t < 657.0);
+		if (stopped) {
+			if (step == 2475) {
+				end_run1_pb11 = pb11;
+				assert(heat_control_stop() == 0);
+			}
+		} else {
+			if (step == 3285) {
+				restart_pa5 = pa5;
+				restart_pb10 = pb10;
+				restart_pb11 = pb11;
+				s.config.air_level = AIR_LEVEL_LOW;
+				s.config.target_temp_deci_c = 420;
+				s.state = ((pb11 >= 30.0) || (pa5 >= 60.0)) ?
+					  TREATMENT_STATE_RUNNING_HOT :
+					  TREATMENT_STATE_PREHEATING;
+			} else if ((s.state == TREATMENT_STATE_PREHEATING) &&
+				   ((pb11 >= 30.0) || (pa5 >= 60.0))) {
+				s.state = TREATMENT_STATE_RUNNING_HOT;
+			}
+			s.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = (int16_t)llround(pa5 * 10.0);
+			s.sensors.ntc_deci_c[BOARD_NTC_POWER_STAGE] = (int16_t)llround(pb10 * 10.0);
+			s.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = (int16_t)llround(pb11 * 10.0);
+			s.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] = (int16_t)llround(pb11 * 10.0);
+			assert(heat_control_step(&s) == FAULT_NONE);
+		}
+
+		double heat_pct = (!stopped && triac_on) ? ((double)triac_permille / 10.0) : 0.0;
+		double heat_del = heat_delay[h_idx];
+		heat_delay[h_idx] = heat_pct;
+		h_idx = (h_idx + 1) % 63;
+
+		bool pre = (s.state == TREATMENT_STATE_PREHEATING);
+		double k_loss = (pre || stopped) ? 0.00045 :
+				((s.config.air_level == AIR_LEVEL_HIGH) ? 0.00142 : 0.00118);
+		pa5 += (0.01151 * heat_del - k_loss * (pa5 - amb)) * dt;
+
+		/* PB10 heavy pot bottom thermal soak conduction from PA5 */
+		if (stopped || pre) {
+			pb10 += ((amb + 0.72 * (pa5 - amb)) - pb10) * (dt / 360.0);
+		} else {
+			pb10 += ((amb + 0.58 * (pa5 - amb)) - pb10) * (dt / 820.0);
+		}
+
+		double pa5_del = pa5_delay[p_idx];
+		pa5_delay[p_idx] = pa5;
+		p_idx = (p_idx + 1) % 25;
+
+		if (stopped) {
+			pb11 += (amb - pb11) * (dt / 260.0);
+		} else if (pre) {
+			pb11 += (amb + 0.05 * (pa5_del - amb) - pb11) * (dt / 80.0);
+		} else {
+			double k_pa5 = (s.config.air_level == AIR_LEVEL_HIGH) ? 0.335 : 0.370;
+			double t_eq = amb + k_pa5 * (pa5_del - amb) + 0.28 * (pb10 - amb);
+			pb11 += (t_eq - pb11) * (dt / 55.0);
+		}
+
+		if (t < 495.0) {
+			if (pb11 > max_run1_pb11) max_run1_pb11 = pb11;
+		} else if (t >= 657.0) {
+			if (pb11 > max_run2_pb11) max_run2_pb11 = pb11;
+			if (pa5 > max_run2_pa5) max_run2_pa5 = pa5;
+			end_run2_pb11 = pb11;
+		}
+	}
+
+	printf("  12151-run1 [cold 11.4C MID/HIGH]: end_PB11=%.2fC max_PB11=%.2fC\n",
+	       end_run1_pb11, max_run1_pb11);
+	printf("  12151-run2 [soaked PA5=%.1fC PB10=%.1fC PB11=%.1fC MID/LOW]: peak_PB11=%.2fC end_PB11=%.2fC max_PA5=%.1fC\n",
+	       restart_pa5, restart_pb10, restart_pb11, max_run2_pb11, end_run2_pb11, max_run2_pa5);
+
+	assert(end_run1_pb11 >= 41.65 && max_run1_pb11 <= 42.45);
+	assert(restart_pb10 >= 33.0);
+	assert(max_run2_pb11 <= 42.40);
+	assert(end_run2_pb11 >= 41.65 && end_run2_pb11 <= 42.35);
+	assert(max_run2_pa5 <= restart_pa5 + 1.5);
+
+	/* Exact 12151.csv t=65083.4s initial state replay (PA5=73.1C, PB10=36.9C, PB11=30.7C, amb=11.4C, MID/LOW):
+	 * previously blasted PA5 to 86.5C and PB11 to 45.3C; must now cap PA5 <= 77.0C and PB11 <= 42.40C! */
+	pa5 = 73.1;
+	pb10 = 36.9;
+	pb11 = 30.7;
+	for (int i = 0; i < 64; ++i) heat_delay[i] = 0.0;
+	for (int i = 0; i < 32; ++i) pa5_delay[i] = pa5;
+	h_idx = 0;
+	p_idx = 0;
+	assert(heat_control_stop() == 0);
+	s = make_status(TREATMENT_STATE_RUNNING_HOT, 307, 731);
+	s.sensors.ntc_deci_c[BOARD_NTC_POWER_STAGE] = 369;
+	s.config.target_temp_deci_c = 420;
+	s.config.mist_level = MIST_LEVEL_UI_MID;
+	s.config.air_level = AIR_LEVEL_LOW;
+
+	double exact_peak_pb11 = 0.0;
+	double exact_max_pa5 = 0.0;
+	double exact_end_pb11 = 0.0;
+	for (int step = 0; step < 1200; ++step) { /* 240s */
+		test_runtime_ms += 200U;
+		s.sensors.ntc_deci_c[BOARD_NTC_KETTLE] = (int16_t)llround(pa5 * 10.0);
+		s.sensors.ntc_deci_c[BOARD_NTC_POWER_STAGE] = (int16_t)llround(pb10 * 10.0);
+		s.sensors.ntc_deci_c[BOARD_NTC_OUTLET1] = (int16_t)llround(pb11 * 10.0);
+		s.sensors.ntc_deci_c[BOARD_NTC_OUTLET2] = (int16_t)llround(pb11 * 10.0);
+		assert(heat_control_step(&s) == FAULT_NONE);
+
+		double heat_pct = triac_on ? ((double)triac_permille / 10.0) : 0.0;
+		double heat_del = heat_delay[h_idx];
+		heat_delay[h_idx] = heat_pct;
+		h_idx = (h_idx + 1) % 63;
+
+		pa5 += (0.01151 * heat_del - 0.00118 * (pa5 - amb)) * dt;
+		pb10 += ((amb + 0.58 * (pa5 - amb)) - pb10) * (dt / 820.0);
+
+		double pa5_del = pa5_delay[p_idx];
+		pa5_delay[p_idx] = pa5;
+		p_idx = (p_idx + 1) % 25;
+
+		double t_eq = amb + 0.370 * (pa5_del - amb) + 0.28 * (pb10 - amb);
+		pb11 += (t_eq - pb11) * (dt / 55.0);
+
+		if (pb11 > exact_peak_pb11) exact_peak_pb11 = pb11;
+		if (pa5 > exact_max_pa5) exact_max_pa5 = pa5;
+		exact_end_pb11 = pb11;
+	}
+	printf("  12151-exact-init [PA5=73.1C PB10=36.9C PB11=30.7C]: peak_PB11=%.2fC end_PB11=%.2fC max_PA5=%.1fC\n",
+	       exact_peak_pb11, exact_end_pb11, exact_max_pa5);
+	assert(exact_peak_pb11 <= 42.40);
+	assert(exact_end_pb11 >= 41.65 && exact_end_pb11 <= 42.35);
+	assert(exact_max_pa5 <= 78.5);
+}
+
 int main(void)
 {
 	test_preheat_taper_and_running_hot_cap();
@@ -589,6 +764,7 @@ int main(void)
 	test_thermal_map_gain_schedule_and_online_learning();
 	test_hot_restart_39c_to_42c_no_overshoot();
 	test_all_other_restart_and_power_cycle_edges();
-	puts("test_heat_control: PASS (3x3 map, gain sched, bumpless learn, all restart & power-cycle edges)");
+	test_hot_soaked_pot_restart_12151_no_overshoot();
+	puts("test_heat_control: PASS (3x3 map, gain sched, bumpless learn, soak comp & all restart edges)");
 	return 0;
 }

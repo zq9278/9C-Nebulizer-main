@@ -39,6 +39,11 @@ static void sensor_service_fan_tach_isr(const struct board_device *port,
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
 
+	/* 下降沿进入中断后复核 PA4 电平：滤除 <2us 的 TRIAC dv/dt 瞬间毛刺（真实 FG 低电平 >1500us）。 */
+	if ((res != NULL) && (board_gpio_get(&res->fan_sense) > 0)) {
+		return;
+	}
+
 	if (fan_tach_has_prev) {
 		uint32_t dt_us = now_us - fan_tach_last_edge_us;
 		if (dt_us < APP_FAN_TACH_MIN_PERIOD_US) {
@@ -211,7 +216,12 @@ int sensor_service_sample(sensor_snapshot_t *snapshot)
 		snapshot->ntc_deci_c[i] = converted.temp_deci_c;
 
 		if (board_ntc_is_enabled((enum board_ntc_id)i)) {
-			snapshot->ntc_open[i] = converted.open_circuit;
+			bool safety_channel = (i == BOARD_NTC_OUTLET1) ||
+					      (i == BOARD_NTC_OUTLET2) ||
+					      (i == BOARD_NTC_KETTLE);
+			snapshot->ntc_open[i] = converted.open_circuit ||
+						(safety_channel &&
+						 (converted.temp_deci_c <= APP_NTC_OPEN_TEMP_DECI_C));
 			snapshot->ntc_short[i] = converted.short_circuit;
 		} else {
 			snapshot->ntc_open[i] = false;

@@ -676,6 +676,43 @@ h1 {
   height: auto;
   min-height: clamp(420px, 50vh, 560px);
 }
+.chart-panel.fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  width: 100vw;
+  height: 100vh;
+  min-height: 100vh;
+  max-height: 100vh;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 16px 22px;
+  background: #ffffff;
+  box-shadow: none;
+  overflow: hidden;
+}
+.chart-panel.fullscreen .panel-header {
+  margin-bottom: 10px;
+}
+.chart-panel.fullscreen .wb-chart {
+  flex: 1;
+  min-height: 0;
+  gap: 10px;
+}
+.chart-panel.fullscreen .wb-chart-legend {
+  gap: 6px;
+}
+.chart-panel.fullscreen .wb-chart-legend button {
+  min-width: 146px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+.chart-panel.fullscreen .wb-chart-plot {
+  height: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
 .chart-panel.compact .wb-chart-plot {
   height: clamp(210px, 28vh, 320px);
 }

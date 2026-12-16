@@ -11,6 +11,9 @@
 #define APP_OUTLET_OVER_TEMP_FAULT_DECI_C       580
 #define APP_OUTLET1_OVER_TEMP_FAULT_DECI_C      APP_OUTLET_OVER_TEMP_FAULT_DECI_C
 
+/* 安全 NTC 低温断路/未连接判定门槛（单位 0.1C）：室内雾化水路不可能 <= -10.0C，防拔线/插座微漏电卡在 -40°C 绕过断路保护。 */
+#define APP_NTC_OPEN_TEMP_DECI_C                (-100)
+
 /* 默认治疗时长，单位秒；600 表示默认治疗 10 分钟。 */
 #define APP_DEFAULT_TREATMENT_TIME_SEC          600
 
@@ -35,9 +38,10 @@
 /* 上位机遥测状态上报周期，单位毫秒。 */
 #define APP_TELEMETRY_PERIOD_MS                 500
 
-/* 雾化板命令应答超时时间，单位毫秒。 */
-#define APP_MIST_LOW_WATER_CONFIRM_MS 20000U
-#define APP_MIST_WATER_RESTORE_MS 5000U
+/* 雾化板缺水与闭环自恢复参数（雾化板自身已有 5s 低水位防抖再停雾，主控确认 2s 即可同步暂停，消除 20s 假治疗窗口）。 */
+#define APP_MIST_LOW_WATER_CONFIRM_MS           2000U
+#define APP_MIST_WATER_RESTORE_MS               5000U
+#define APP_MIST_RESTART_COOLDOWN_MS            3000U
 
 #define APP_MIST_CMD_TIMEOUT_MS                 250
 
@@ -102,32 +106,34 @@
 /* 风扇高档占空比，单位百分比。 */
 #define FAN_LEVEL_HIGH_PERCENT                  40U
 
-/* 4 线风扇 FG 测速（PA4 下降沿中断）：标准风扇每转 2 脉冲，500us 抗干扰消抖，500ms 刷新 RPM，1s 无脉冲归零。 */
+/* 4 线风扇 FG 测速（PA4 下降沿中断）：标准风扇每转 2 脉冲，2500us（12000 RPM 上限）抗 TRIAC EMI 干扰消抖，500ms 刷新 RPM，1s 无脉冲归零。 */
 #define APP_FAN_TACH_PULSES_PER_REV             2U
-#define APP_FAN_TACH_MIN_PERIOD_US              500U
+#define APP_FAN_TACH_MIN_PERIOD_US              2500U
 #define APP_FAN_RPM_WINDOW_MS                   500U
 #define APP_FAN_RPM_STALE_MS                    1000U
 
-/* 4 线风扇 PA4 停转/断线保护与出雾口堵口检测（基于实机三姿态三档标定数据）：
- * - 空吹 30%/35%/40% = 3221 / 3706 / 4148 RPM；
- * - 贴眼 30%/35%/40% = 3307 / 3816 / 4275 RPM；
- * - 堵死 30%/35%/40% = 3593 / 4189 / 4721 RPM（相对贴眼 +8.6%~+10.4%，稳态抖动 ≤ ±4 RPM）；
- * - 阈值设在「贴眼 → 堵死」间隙约 65% 处，按实时 fan_output% 线性插值，并屏蔽起转/降档过渡 5 秒防误报。 */
+/* 4 线风扇 PA4 停转/断线保护与出雾口堵口检测（结合干吹标定 12142 + 实机热雾贴眼 12143/12144 校准）：
+ * - 干吹空吹 30%/35%/40% = 3221 / 3706 / 4148 RPM；
+ * - 干吹贴眼 30%/35%/40% = 3307 / 3816 / 4275 RPM；
+ * - 热雾贴眼 30%/35%/40% = 3356 / 3870 / 4300 RPM（热湿空气密度降低，相对干吹上漂 +25~+55 RPM）；
+ * - 干吹堵死 30%/35%/40% = 3593 / 4189 / 4721 RPM（热雾堵死更高）；
+ * - 阈值留足热雾贴眼 +189~+330 RPM 裕量，8s 持续确认，并屏蔽起转/切档过渡 5s 及 fan_boost 降温加速期防误报。 */
 #define APP_FAN_STARTUP_GRACE_MS                3000U
 #define APP_FAN_STALL_MIN_RPM                   300U
 #define APP_FAN_STALL_DEBOUNCE_MS               3000U
 
 #define APP_FAN_BLOCK_DETECT_ENABLED            1U
-#define APP_FAN_BLOCK_LOW_THR_RPM               3495U
-#define APP_FAN_BLOCK_MID_THR_RPM               4058U
-#define APP_FAN_BLOCK_HIGH_THR_RPM              4565U
+#define APP_FAN_BLOCK_LOW_THR_RPM               3545U
+#define APP_FAN_BLOCK_MID_THR_RPM               4125U
+#define APP_FAN_BLOCK_HIGH_THR_RPM              4630U
 #define APP_FAN_BLOCK_BOOST_SLOPE_RPM_PER_PCT   102U
 #define APP_FAN_BLOCK_MAX_PWM_PCT               55U
 #define APP_FAN_BLOCK_STEP_BLANK_MS             5000U
-#define APP_FAN_BLOCK_RPM_DEBOUNCE_MS           6000U
+#define APP_FAN_BLOCK_RPM_DEBOUNCE_MS           8000U
 
-/* 热力学堵水兜底判据（防半堵/水膜/风扇老化漏报；全实测正常曲线 0 误报，真实积水提前 45 秒检出）。 */
+/* 热力学堵水兜底判据（防半堵/水膜/风扇老化漏报；要求 PB11 >= 5.0C 防异常低温传感器误报为堵塞）。 */
 #define APP_THERMAL_BLOCK_MIN_HOT_MS            60000U
+#define APP_THERMAL_BLOCK_MIN_OUTLET_DECI_C     50
 #define APP_THERMAL_BLOCK_MIN_POT_DECI_C        780
 #define APP_THERMAL_BLOCK_MIN_DIFF_DECI_C       520
 #define APP_THERMAL_BLOCK_MIN_ERR_DECI_C        80
@@ -199,7 +205,7 @@
 #define APP_HEAT_INNER_PID_KI_DEFAULT_MILLI     45
 #define APP_HEAT_INNER_PID_KD_DEFAULT_MILLI     5000
 #define APP_HEAT_INNER_PID_I_LIMIT_DEFAULT      350
-#define APP_HEAT_INNER_I_SEPARATION_DECI_C      20
+#define APP_HEAT_INNER_I_SEPARATION_DECI_C      60
 
 #define APP_HEAT_PREHEAT_PID_KP_DEFAULT_MILLI   APP_HEAT_INNER_PID_KP_DEFAULT_MILLI
 #define APP_HEAT_PREHEAT_PID_KI_DEFAULT_MILLI   APP_HEAT_INNER_PID_KI_DEFAULT_MILLI
@@ -262,8 +268,16 @@
 #define APP_HEAT_POSTURE_SCALE_MAX_PERMILLE     1250U
 #define APP_HEAT_POSTURE_ALPHA_PERMILLE         150U
 
-/* 串级内环跟随抗饱和带（0.1C）：PA5 落后目标锅温超过 2.0C 时冻结外环正积分，防热机重启开局狂积风。 */
-#define APP_HEAT_INNER_LAG_BAND_DECI_C          20
+/* 串级内环跟随抗饱和带（0.1C）：PA5 落后目标锅温超过 3.5C 时冻结外环正积分，防热机重启开局狂积风且不与内环互锁。 */
+#define APP_HEAT_INNER_LAG_BAND_DECI_C          35
+
+/* PB10 锅底蓄热（整锅热透）前馈补偿与出口超温硬断热保护（基于实机日志 12151 双表面热模型辨识，RMSE=0.49C）：
+ * - 冷锅首轮启动（PB10 - Tamb <= 10.0C）不扣减前馈，保持极速冷机升温；
+ * - 长时运行或热锅停机再启动时，热量传导至整个锅底腔体（PB10 升至 36~42C），按 0.34 权重自动下调所需 PA5 锅壁前馈，
+ *   并在出口逼近/超出目标 +0.3C 时立即切断加热，彻底消除“锅没降温二次治疗冲 45°C”问题。 */
+#define APP_HEAT_SOAK_DEADBAND_DECI_C           100
+#define APP_HEAT_SOAK_WEIGHT_PERMILLE           340U
+#define APP_HEAT_OUTLET_OVERTEMP_CUTOFF_DECI_C  3
 
 /* 兼容旧宏（供单档参考） */
 #define APP_HEAT_FF_POT_MIST_LOW_DECI_C         (-20)

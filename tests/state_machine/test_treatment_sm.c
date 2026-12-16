@@ -104,9 +104,27 @@ static void treatment_sm_test_stop_done_and_fault_invariants(void)
 	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_FAULT);
 	assert(!accepted);
 
-	/* FAULT_CLEAR with keep_warm enters KEEP_WARM. */
+	/* FAULT_CLEAR with keep_warm enters KEEP_WARM for non-blockage faults. */
 	status.config.keep_warm_enabled = true;
 	evt.type = APP_EVT_FAULT_CLEAR;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_KEEP_WARM);
+	assert(accepted);
+
+	/* FAULT_OUTLET_BLOCKED with remaining_sec > 0 enters PAUSED on FAULT_CLEAR (even if keep_warm is enabled!),
+	 * waiting for user RESUME; if remaining_sec == 0, falls back to KEEP_WARM / READY. */
+	status.state = TREATMENT_STATE_FAULT;
+	status.fault = FAULT_OUTLET_BLOCKED;
+	status.remaining_sec = 331U;
+	status.config.keep_warm_enabled = true;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_PAUSED);
+	assert(accepted);
+	status.config.keep_warm_enabled = false;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_PAUSED);
+	assert(accepted);
+	status.remaining_sec = 0U;
+	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_READY);
+	assert(accepted);
+	status.config.keep_warm_enabled = true;
 	assert(treatment_sm_handle_event(status.state, &evt, &status, &accepted) == TREATMENT_STATE_KEEP_WARM);
 	assert(accepted);
 
@@ -128,6 +146,20 @@ static void treatment_sm_test_stop_done_and_fault_invariants(void)
 	assert(!accepted);
 	status.fault = FAULT_OVER_TEMP;
 	assert(treatment_sm_handle_event(TREATMENT_STATE_FAULT, &evt, &status, &accepted) == TREATMENT_STATE_FAULT);
+	assert(!accepted);
+
+	/* Disconnected outlet NTC (-40.0C or ntc_open) blocks both HOT and COLD start & resume. */
+	status = startable_status(TREATMENT_MODE_HOT, -400);
+	evt.type = APP_EVT_START;
+	assert(treatment_sm_handle_event(TREATMENT_STATE_READY, &evt, &status, &accepted) == TREATMENT_STATE_READY);
+	assert(!accepted);
+	status.config.mode = TREATMENT_MODE_COLD;
+	assert(treatment_sm_handle_event(TREATMENT_STATE_READY, &evt, &status, &accepted) == TREATMENT_STATE_READY);
+	assert(!accepted);
+	status = startable_status(TREATMENT_MODE_HOT, 250);
+	status.sensors.ntc_open[BOARD_NTC_OUTLET2] = true;
+	evt.type = APP_EVT_RESUME;
+	assert(treatment_sm_handle_event(TREATMENT_STATE_PAUSED, &evt, &status, &accepted) == TREATMENT_STATE_PAUSED);
 	assert(!accepted);
 }
 

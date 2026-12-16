@@ -95,13 +95,13 @@
 }
 .wb-chart-cursor {
   position: absolute;
-  top: 8px;
-  left: 80px;
+  top: 0;
+  left: 64px;
   background: #ffffffeb;
   border: 1px solid #d7e2ec;
-  border-radius: 6px;
-  padding: 6px 12px;
-  font-size: 12px;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
   pointer-events: none;
   color: #3f576f;
 }
@@ -115,4 +115,114 @@
 }
 .wb-chart-footer .live {
   color: #3c9c88;
+}
+.wb-measure-panel {
+  border: 1px solid #d7e3f0;
+  background: #f8fbff;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-measure-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: #3f576f;
+}
+.wb-measure-x {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.wb-measure-x strong {
+  color: #1c56a3;
+  font-variant-numeric: tabular-nums;
+}
+.wb-measure-x small {
+  color: #708498;
+  font-size: 12px;
+}
+.wb-tag-a,
+.wb-tag-b {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.wb-tag-a {
+  background: #fdecef;
+  color: #c22e46;
+  border: 1px solid #f6ccd3;
+}
+.wb-tag-b {
+  background: #e9f3ff;
+  color: #1b65c4;
+  border: 1px solid #c5defa;
+}
+.wb-measure-controls {
+  display: flex;
+  gap: 6px;
+}
+.wb-measure-controls button {
+  font-size: 12px;
+  padding: 4px 9px;
+}
+.wb-measure-table-wrap {
+  max-height: 160px;
+  overflow: auto;
+  border: 1px solid #e3ebf3;
+  border-radius: 6px;
+  background: #ffffff;
+}
+.wb-measure-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.wb-measure-table th,
+.wb-measure-table td {
+  padding: 5px 8px;
+  text-align: right;
+  border-bottom: 1px solid #edf2f7;
+  white-space: nowrap;
+}
+.wb-measure-table th {
+  position: sticky;
+  top: 0;
+  background: #f4f8fc;
+  color: #5b7186;
+  font-weight: 600;
+}
+.wb-measure-table th:first-child,
+.wb-measure-table td:first-child {
+  text-align: left;
+}
+.wb-measure-table td:first-child i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.wb-measure-table td:first-child small {
+  margin-left: 4px;
+  color: #7d90a3;
+}
+.wb-measure-table tr:last-child td {
+  border-bottom: none;
+}
+.wb-measure-strong {
+  font-weight: 600;
+  color: #243b53;
 }

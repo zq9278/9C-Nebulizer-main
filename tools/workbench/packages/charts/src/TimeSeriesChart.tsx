@@ -1,6 +1,25 @@
 import { useEffect, useRef, useState, useMemo } from "react";
 import { SampleBuffer, type Channel, type Sample } from "@workbench/core";
+import {
+  findNearestBufferSample,
+  computeTwoPointStats,
+  formatDurationSec,
+} from "./measure";
+import { layoutCurveLabels, type CurvePolyline } from "./labels";
 import "./chart.css";
+export {
+  findNearestBufferSample,
+  computeTwoPointStats,
+  formatDurationSec,
+  type ChannelTwoPointStats,
+  type TwoPointMeasurement,
+} from "./measure";
+export {
+  layoutCurveLabels,
+  type CurvePolyline,
+  type PlacedCurveLabel,
+  type PlotBounds,
+} from "./labels";
 export interface TimeSeriesChartProps {
   buffer: SampleBuffer;
   channels: Channel[];
@@ -60,9 +79,17 @@ export function TimeSeriesChart({
     [windowSec, setWindowSec] = useState(60);
   const [yView, setYView] = useState({ factor: 1, offset: 0 }),
     [hover, setHover] = useState<{ x: number; y: number } | null>(null);
+  const [measureMode, setMeasureMode] = useState(false);
+  const [cursorTimes, setCursorTimes] = useState<[number | null, number | null]>([
+    null,
+    null,
+  ]);
+  const prevLabelFracs = useRef<Map<string, number>>(new Map());
   const dragging = useRef<{
+    kind: "pan" | "cursorA" | "cursorB";
     x: number;
     y: number;
+    moved: boolean;
     range: [number, number];
     offset: number;
   } | null>(null);
@@ -101,6 +128,24 @@ export function TimeSeriesChart({
       ),
     [buffer, current[0], current[1], pointRevision, visible],
   );
+  const pointA = useMemo(
+    () =>
+      cursorTimes[0] !== null
+        ? findNearestBufferSample(buffer, cursorTimes[0]) ?? null
+        : null,
+    [buffer, cursorTimes[0], revision],
+  );
+  const pointB = useMemo(
+    () =>
+      cursorTimes[1] !== null
+        ? findNearestBufferSample(buffer, cursorTimes[1]) ?? null
+        : null,
+    [buffer, cursorTimes[1], revision],
+  );
+  const measurement = useMemo(() => {
+    if (!pointA || !pointB) return null;
+    return computeTwoPointStats(buffer, pointA, pointB, visible);
+  }, [buffer, pointA, pointB, visible, revision]);
   useEffect(() => {
     const el = canvas.current;
     if (!el) return;
@@ -218,8 +263,11 @@ export function TimeSeriesChart({
     ctx.beginPath();
     ctx.rect(left, top, w, h);
     ctx.clip();
+    const polylines: CurvePolyline[] = [];
+    ctx.font = '600 11px "Segoe UI", "Microsoft YaHei", sans-serif';
     for (const channel of visible) {
       const [lo, hi] = scales.get(channel.unit)!;
+      const screenPts: Array<{ x: number; y: number }> = [];
       ctx.strokeStyle = channel.color;
       ctx.lineWidth = 1.8;
       ctx.beginPath();
@@ -232,6 +280,7 @@ export function TimeSeriesChart({
         }
         const py = top + ((hi - value) / (hi - lo)) * h,
           px = x(point.time);
+        screenPts.push({ x: px, y: py });
         if (move) {
           ctx.moveTo(px, py);
           move = false;
@@ -251,6 +300,127 @@ export function TimeSeriesChart({
         );
         ctx.fill();
       }
+      if (screenPts.length > 0) {
+        const tw = Math.ceil(ctx.measureText(channel.label).width);
+        polylines.push({
+          id: channel.id,
+          text: channel.label,
+          color: channel.color,
+          points: screenPts,
+          width: tw + 16,
+          height: 18,
+        });
+      }
+    }
+    if (polylines.length > 0) {
+      const avoidXs: number[] = [];
+      if (pointA) avoidXs.push(x(pointA.time));
+      if (pointB) avoidXs.push(x(pointB.time));
+      const placedLabels = layoutCurveLabels(
+        polylines,
+        { left, top, width: w, height: h },
+        { avoidXs, prevXFracs: prevLabelFracs.current, topReserve: 24, gap: 4 },
+      );
+      const nextFracs = new Map<string, number>();
+      ctx.font = '600 11px "Segoe UI", "Microsoft YaHei", sans-serif';
+      for (const lb of placedLabels) {
+        nextFracs.set(lb.id, lb.xFrac);
+        const cx = lb.boxX + lb.width / 2;
+        const cy = lb.boxY + lb.height / 2;
+        const dist = Math.hypot(cx - lb.anchorX, cy - lb.anchorY);
+        if (dist > 6) {
+          ctx.strokeStyle = lb.color;
+          ctx.globalAlpha = 0.55;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(lb.anchorX, lb.anchorY);
+          ctx.lineTo(
+            Math.max(lb.boxX, Math.min(lb.boxX + lb.width, lb.anchorX)),
+            lb.anchorY < cy ? lb.boxY : lb.boxY + lb.height,
+          );
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+        ctx.fillStyle = lb.color;
+        ctx.beginPath();
+        ctx.arc(lb.anchorX, lb.anchorY, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+        ctx.strokeStyle = lb.color;
+        ctx.lineWidth = 1;
+        ctx.fillRect(lb.boxX, lb.boxY, lb.width, lb.height);
+        ctx.strokeRect(lb.boxX, lb.boxY, lb.width, lb.height);
+        ctx.fillStyle = lb.color;
+        ctx.fillRect(lb.boxX, lb.boxY, 3, lb.height);
+        ctx.fillStyle = "#2b4054";
+        ctx.textAlign = "left";
+        ctx.fillText(lb.text, lb.boxX + 7, lb.boxY + 13);
+      }
+      prevLabelFracs.current = nextFracs;
+    }
+    if (pointA && pointB) {
+      const xa = x(pointA.time);
+      const xb = x(pointB.time);
+      const bandLo = Math.max(left, Math.min(xa, xb));
+      const bandHi = Math.min(left + w, Math.max(xa, xb));
+      if (bandHi > bandLo) {
+        ctx.fillStyle = "rgba(39, 110, 208, 0.07)";
+        ctx.fillRect(bandLo, top, bandHi - bandLo, h);
+      }
+    }
+    const drawCursor = (
+      sample: Sample | null,
+      tag: string,
+      color: string,
+    ) => {
+      if (!sample) return;
+      const cx = x(sample.time);
+      if (cx < left - 1 || cx > left + w + 1) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(cx, top);
+      ctx.lineTo(cx, top + h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const channel of visible) {
+        const val = sample.values[channel.id];
+        if (!Number.isFinite(val)) continue;
+        const [lo, hi] = scales.get(channel.unit)!;
+        const cy = top + ((hi - val) / (hi - lo)) * h;
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = channel.color;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.fillStyle = color;
+      ctx.fillRect(cx - 10, top + 2, 20, 16);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = '600 11px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = "center";
+      ctx.fillText(tag, cx, top + 14);
+    };
+    drawCursor(pointA, "A", "#d63b52");
+    drawCursor(pointB, "B", "#1d70d6");
+    if (pointA && pointB) {
+      const xa = x(pointA.time);
+      const xb = x(pointB.time);
+      const midX = Math.max(left + 44, Math.min(left + w - 44, (xa + xb) / 2));
+      const dtText = `Δt ${pointB.time - pointA.time >= 0 ? "+" : ""}${(pointB.time - pointA.time).toFixed(2)}s`;
+      ctx.font = '600 11px "Segoe UI", "Microsoft YaHei", sans-serif';
+      const tw = ctx.measureText(dtText).width + 14;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.strokeStyle = "#b8d0ee";
+      ctx.lineWidth = 1;
+      ctx.fillRect(midX - tw / 2, top + 2, tw, 18);
+      ctx.strokeRect(midX - tw / 2, top + 2, tw, 18);
+      ctx.fillStyle = "#235aa6";
+      ctx.textAlign = "center";
+      ctx.fillText(dtText, midX, top + 14);
     }
     if (hover && hover.x >= left && hover.x <= left + w) {
       ctx.strokeStyle = "#71899b";
@@ -262,7 +432,20 @@ export function TimeSeriesChart({
       ctx.setLineDash([]);
     }
     ctx.restore();
-  }, [size, points, visible, units, left, right, current[0], current[1], yView, hover]);
+  }, [
+    size,
+    points,
+    visible,
+    units,
+    left,
+    right,
+    current[0],
+    current[1],
+    yView,
+    hover,
+    pointA,
+    pointB,
+  ]);
   const hoverTime = hover
     ? current[0] +
       (Math.max(0, Math.min(1, (hover.x - left) / plotW))) *
@@ -317,6 +500,28 @@ export function TimeSeriesChart({
           >
             实时跟随
           </button>
+          <button
+            data-testid="chart-toggle-all-btn"
+            onClick={() =>
+              setHidden(visible.length > 0 ? channels.map((c) => c.id) : [])
+            }
+          >
+            {visible.length > 0 ? "关闭全部曲线" : "显示全部曲线"}
+          </button>
+          <button
+            data-testid="chart-measure-btn"
+            className={measureMode ? "selected" : ""}
+            onClick={() => {
+              if (measureMode) {
+                setMeasureMode(false);
+                setCursorTimes([null, null]);
+              } else {
+                setMeasureMode(true);
+              }
+            }}
+          >
+            {measureMode ? "退出双点测量" : "双点测量"}
+          </button>
           {onExport && <button onClick={onExport}>导出 CSV</button>}
           {onClear && (
             <button
@@ -324,6 +529,7 @@ export function TimeSeriesChart({
                 onClear();
                 setRange(null);
                 setYView({ factor: 1, offset: 0 });
+                setCursorTimes([null, null]);
               }}
             >
               清空
@@ -359,23 +565,55 @@ export function TimeSeriesChart({
         <canvas
           ref={canvas}
           onDoubleClick={() => {
+            if (measureMode) return;
             setRange(null);
             setYView({ factor: 1, offset: 0 });
           }}
           onPointerDown={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const px = e.clientX - rect.left;
             e.currentTarget.setPointerCapture(e.pointerId);
+            const timeSpan = Math.max(1e-6, current[1] - current[0]);
+            const timeToPx = (t: number) =>
+              left + ((t - current[0]) / timeSpan) * plotW;
+            let kind: "pan" | "cursorA" | "cursorB" = "pan";
+            if (measureMode) {
+              const distA = pointA ? Math.abs(px - timeToPx(pointA.time)) : Infinity;
+              const distB = pointB ? Math.abs(px - timeToPx(pointB.time)) : Infinity;
+              if (distA <= 12 && distA <= distB) kind = "cursorA";
+              else if (distB <= 12) kind = "cursorB";
+            }
             dragging.current = {
+              kind,
               x: e.clientX,
               y: e.clientY,
+              moved: false,
               range: current,
               offset: yView.offset,
             };
           }}
           onPointerMove={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
-            setHover({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+            const px = e.clientX - rect.left;
+            const py = e.clientY - rect.top;
+            setHover({ x: px, y: py });
             const d = dragging.current;
-            if (d) {
+            if (!d) return;
+            if (Math.abs(e.clientX - d.x) > 4 || Math.abs(e.clientY - d.y) > 4) {
+              d.moved = true;
+            }
+            if (d.kind === "cursorA" || d.kind === "cursorB") {
+              const ratio = Math.max(0, Math.min(1, (px - left) / plotW));
+              const t = current[0] + ratio * (current[1] - current[0]);
+              const snapped = findNearestBufferSample(buffer, t);
+              if (snapped) {
+                setCursorTimes((prev) =>
+                  d.kind === "cursorA" ? [snapped.time, prev[1]] : [prev[0], snapped.time],
+                );
+              }
+              return;
+            }
+            if (d.moved) {
               const dx =
                 ((e.clientX - d.x) / plotW) * (d.range[1] - d.range[0]);
               setRange([d.range[0] - dx, d.range[1] - dx]);
@@ -385,8 +623,25 @@ export function TimeSeriesChart({
               }));
             }
           }}
-          onPointerUp={() => {
+          onPointerUp={(e) => {
+            const d = dragging.current;
             dragging.current = null;
+            if (!d || d.moved || d.kind !== "pan" || !measureMode || !buffer.length) {
+              return;
+            }
+            const rect = e.currentTarget.getBoundingClientRect();
+            const px = e.clientX - rect.left;
+            if (px < left || px > left + plotW) return;
+            const ratio = Math.max(0, Math.min(1, (px - left) / plotW));
+            const t = current[0] + ratio * (current[1] - current[0]);
+            const snapped = findNearestBufferSample(buffer, t);
+            if (!snapped) return;
+            setCursorTimes((prev) => {
+              if (prev[0] === null || prev[1] !== null) {
+                return [snapped.time, null];
+              }
+              return [prev[0], snapped.time];
+            });
           }}
           onPointerCancel={() => {
             dragging.current = null;
@@ -402,12 +657,110 @@ export function TimeSeriesChart({
             <small>连接设备后，采样数据会显示在这里</small>
           </div>
         )}
+        {buffer.length > 0 && visible.length === 0 && (
+          <div className="wb-chart-empty">
+            <strong>已关闭全部曲线</strong>
+            <small>点击上方图例按需开启通道，或点击「显示全部曲线」</small>
+          </div>
+        )}
         {hover && buffer.length > 0 && inspected && (
           <div className="wb-chart-cursor">
             {inspected.time.toFixed(2)} s · {range ? "历史视图" : "实时视图"}
           </div>
         )}
       </div>
+      {measureMode && (
+        <div className="wb-measure-panel" data-testid="chart-measure-panel">
+          <div className="wb-measure-header">
+            <div className="wb-measure-x">
+              {measurement ? (
+                <>
+                  <span className="wb-tag-a">A: {measurement.tA.toFixed(2)} s</span>
+                  <span className="wb-tag-b">B: {measurement.tB.toFixed(2)} s</span>
+                  <strong data-testid="chart-measure-dt">
+                    横轴 Δt = {formatDurationSec(measurement.dt)}
+                  </strong>
+                  <small>区间 {measurement.sampleCount.toLocaleString()} 点（拖动 A/B 线可微调）</small>
+                </>
+              ) : pointA ? (
+                <>
+                  <span className="wb-tag-a">A: {pointA.time.toFixed(2)} s</span>
+                  <span>请在曲线图上点击第 2 个点（B）完成测量</span>
+                </>
+              ) : (
+                <span>双点测量已开启：请在曲线图上依次点击点 A 和点 B（空白处拖动仍可平移）</span>
+              )}
+            </div>
+            <div className="wb-measure-controls">
+              {pointA && pointB && (
+                <button
+                  onClick={() => setCursorTimes([pointB.time, pointA.time])}
+                >
+                  交换 A/B
+                </button>
+              )}
+              {(pointA || pointB) && (
+                <button onClick={() => setCursorTimes([null, null])}>
+                  清除标点
+                </button>
+              )}
+            </div>
+          </div>
+          {measurement && measurement.channels.length > 0 && (
+            <div className="wb-measure-table-wrap">
+              <table className="wb-measure-table">
+                <thead>
+                  <tr>
+                    <th>纵轴通道</th>
+                    <th>点 A</th>
+                    <th>点 B</th>
+                    <th>ΔY (B - A)</th>
+                    <th>变化率 (ΔY/Δt)</th>
+                    <th>最小</th>
+                    <th>最大</th>
+                    <th>峰峰值</th>
+                    <th>均值</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {measurement.channels.map((ch) => {
+                    const fmt = (v: number | null, digits = 1) =>
+                      v === null ? "—" : v.toFixed(digits);
+                    const fmtSigned = (v: number | null, digits = 1) =>
+                      v === null
+                        ? "—"
+                        : `${v >= 0 ? "+" : ""}${v.toFixed(digits)}`;
+                    const slopeDigits = ch.unit === "RPM" ? 1 : 3;
+                    return (
+                      <tr key={ch.id}>
+                        <td>
+                          <i style={{ background: ch.color }} />
+                          {ch.label}
+                          <small>{ch.unit}</small>
+                        </td>
+                        <td>{fmt(ch.yA)}</td>
+                        <td>{fmt(ch.yB)}</td>
+                        <td className="wb-measure-strong">
+                          {fmtSigned(ch.dy)} {ch.unit}
+                        </td>
+                        <td className="wb-measure-strong">
+                          {ch.slopePerSec === null
+                            ? "—"
+                            : `${fmtSigned(ch.slopePerSec, slopeDigits)} ${ch.unit}/s`}
+                        </td>
+                        <td>{fmt(ch.min)}</td>
+                        <td>{fmt(ch.max)}</td>
+                        <td>{fmt(ch.peakToPeak)}</td>
+                        <td>{fmt(ch.avg)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
       <div className="wb-chart-footer">
         <span className={range ? "" : "live"}>
           {range ? "已暂停跟随" : "● 实时跟随"} · 滚轮缩放时间 / Ctrl +

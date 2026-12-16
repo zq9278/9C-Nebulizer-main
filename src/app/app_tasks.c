@@ -30,6 +30,8 @@
 #define HOST_ERR_MIST_LOW_WATER     0x43U
 #define HOST_ERR_MIST_OFFLINE       0x44U
 #define HOST_ERR_MIST_SAFETY_LOCKED 0x45U
+#define HOST_ERR_SENSOR_NTC_OPEN    0x46U
+#define HOST_ERR_SENSOR_NTC_SHORT   0x47U
 
 static maintenance_control_t maintenance_ctx;
 static bool maintenance_pa5_limited;
@@ -37,6 +39,8 @@ static bool treatment_official_started;
 static bool preheat_ready_pending;
 static uint8_t debug_command_error;
 static bool debug_release_hold;
+static bool fault_resume_session;
+static safety_pause_reason_t pending_pause_reason;
 
 /* 非阻塞开机自检计时器。 */
 static struct {
@@ -79,6 +83,44 @@ static bool app_state_is_startable(treatment_state_t state)
 	       (state == TREATMENT_STATE_CONFIGURING) ||
 	       (state == TREATMENT_STATE_DONE) ||
 	       (state == TREATMENT_STATE_KEEP_WARM);
+}
+
+static uint8_t app_sensors_ntc_live_error(const sensor_snapshot_t *sensors)
+{
+	static const enum board_ntc_id safety_ntcs[] = {
+		BOARD_NTC_OUTLET1,
+		BOARD_NTC_OUTLET2,
+		BOARD_NTC_KETTLE,
+	};
+
+	for (size_t idx = 0U; idx < ARRAY_SIZE(safety_ntcs); ++idx) {
+		size_t i = safety_ntcs[idx];
+
+		if (sensors->ntc_open[i] || (sensors->ntc_deci_c[i] <= APP_NTC_OPEN_TEMP_DECI_C)) {
+			return HOST_ERR_SENSOR_NTC_OPEN;
+		}
+		if (sensors->ntc_short[i]) {
+			return HOST_ERR_SENSOR_NTC_SHORT;
+		}
+	}
+
+	return 0U;
+}
+
+static uint8_t app_status_ntc_error(const telemetry_status_t *status)
+{
+	uint8_t live = app_sensors_ntc_live_error(&status->sensors);
+
+	if (live != 0U) {
+		return live;
+	}
+	if (status->fault == FAULT_SENSOR_NTC_OPEN) {
+		return HOST_ERR_SENSOR_NTC_OPEN;
+	}
+	if (status->fault == FAULT_SENSOR_NTC_SHORT) {
+		return HOST_ERR_SENSOR_NTC_SHORT;
+	}
+	return 0U;
 }
 
 static void app_maintenance_drive_outputs(const maintenance_control_t *maint,
@@ -181,6 +223,7 @@ static void app_apply_state_transition_ex(treatment_state_t state, bool emit_fin
 	switch (state) {
 	case TREATMENT_STATE_READY:
 		treatment_official_started = false;
+		fault_resume_session = false;
 		maintenance_ctx.active = false;
 		app_maintenance_stop_outputs();
 		break;
@@ -192,7 +235,9 @@ static void app_apply_state_transition_ex(treatment_state_t state, bool emit_fin
 		break;
 
 	case TREATMENT_STATE_FAULT:
-		treatment_official_started = false;
+		if (!fault_resume_session) {
+			treatment_official_started = false;
+		}
 		maintenance_ctx.active = false;
 		app_maintenance_stop_outputs();
 		safety_service_enter_safe_state(app_context_get_fault());
@@ -200,6 +245,7 @@ static void app_apply_state_transition_ex(treatment_state_t state, bool emit_fin
 
 	case TREATMENT_STATE_DONE:
 	case TREATMENT_STATE_KEEP_WARM:
+		fault_resume_session = false;
 		maintenance_ctx.active = false;
 		app_maintenance_stop_outputs();
 		break;
@@ -232,11 +278,29 @@ static void app_apply_state_transition_ex(treatment_state_t state, bool emit_fin
 		app_send_treatment_event(HOST_TREATMENT_EVT_PREHEAT_STARTED);
 	}
 
+	if ((state == TREATMENT_STATE_PAUSED) &&
+	    (previous_state != TREATMENT_STATE_PAUSED)) {
+		telemetry_status_t pause_status;
+		safety_pause_reason_t reason = pending_pause_reason;
+
+		pending_pause_reason = SAFETY_PAUSE_NONE;
+		app_send_treatment_event(HOST_TREATMENT_EVT_PAUSED);
+		if (reason != SAFETY_PAUSE_NONE) {
+			app_context_get_status(&pause_status);
+			debug_service_event(4U, (uint32_t)reason, &pause_status);
+		}
+	}
+
 	if (((state == TREATMENT_STATE_RUNNING_HOT) ||
 	     (state == TREATMENT_STATE_RUNNING_COLD)) &&
 	    !treatment_official_started) {
 		treatment_official_started = true;
 		app_send_treatment_event(HOST_TREATMENT_EVT_STARTED);
+	} else if (((previous_state == TREATMENT_STATE_PAUSED) ||
+		    (previous_state == TREATMENT_STATE_PREHEATING)) &&
+		   ((state == TREATMENT_STATE_RUNNING_HOT) ||
+		    (state == TREATMENT_STATE_RUNNING_COLD))) {
+		app_send_treatment_event(HOST_TREATMENT_EVT_RESUMED);
 	}
 }
 
@@ -290,6 +354,9 @@ static void app_maintenance_drive_outputs(const maintenance_control_t *maint,
 			    sensors->ntc_short[BOARD_NTC_OUTLET1] ||
 			    sensors->ntc_open[BOARD_NTC_OUTLET2] ||
 			    sensors->ntc_short[BOARD_NTC_OUTLET2] ||
+			    (sensors->ntc_deci_c[BOARD_NTC_KETTLE] <= APP_NTC_OPEN_TEMP_DECI_C) ||
+			    (sensors->ntc_deci_c[BOARD_NTC_OUTLET1] <= APP_NTC_OPEN_TEMP_DECI_C) ||
+			    (sensors->ntc_deci_c[BOARD_NTC_OUTLET2] <= APP_NTC_OPEN_TEMP_DECI_C) ||
 			    (sensors->ntc_deci_c[BOARD_NTC_OUTLET1] >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C) ||
 			    (sensors->ntc_deci_c[BOARD_NTC_OUTLET2] >= APP_OUTLET_OVER_TEMP_FAULT_DECI_C)) {
 				heat_blocked = true;
@@ -385,6 +452,13 @@ static void app_pending_start_poll(uint32_t now_ms)
 	}
 
 	app_context_get_status(&status);
+	{
+		uint8_t ntc_err = app_status_ntc_error(&status);
+		if (ntc_err != 0U) {
+			app_command_finish_deferred(&cmd, false, ntc_err);
+			return;
+		}
+	}
 	if (!app_state_is_startable(status.state) || status.maintenance.active ||
 	    (status.fault != FAULT_NONE) || !status.sensors.cover_closed ||
 	    !status.mist.online || status.mist.low_water || status.mist.safety_locked) {
@@ -399,6 +473,10 @@ static void app_pending_start_poll(uint32_t now_ms)
 	}
 
 	debug_release_hold = false;
+	fault_resume_session = false;
+	if (!cmd.debug_session) {
+		app_context_heartbeat_touch();
+	}
 	app_context_set_remaining_sec(status.config.duration_sec);
 	treatment_official_started = false;
 	if (!cmd.debug_session) {
@@ -574,6 +652,10 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 			error = 11U;
 			break;
 		}
+		error = app_status_ntc_error(&status);
+		if (error != 0U) {
+			break;
+		}
 		if (pending_start.active || !app_state_is_startable(status.state) ||
 		    (status.fault != FAULT_NONE)) {
 			error = HOST_ERR_STATE_REJECTED;
@@ -597,6 +679,9 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		}
 
 		/* 先停止加热以释放 PA7，随后启动 1000ms 非阻塞 OTP 复位脉冲。 */
+		if (!cmd->debug_session) {
+			app_context_heartbeat_touch();
+		}
 		(void)heat_control_stop();
 		if (mist_service_otp_reset_begin() != 0) {
 			LOG_ERR("otp reset begin failed before HOST_CMD_START");
@@ -615,6 +700,7 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 
 	case HOST_CMD_PAUSE:
 		app_pending_start_abort(HOST_ERR_STATE_REJECTED);
+		pending_pause_reason = SAFETY_PAUSE_MANUAL;
 		sm_evt.type = APP_EVT_PAUSE;
 		break;
 
@@ -622,6 +708,13 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		if (status.maintenance.active) {
 			error = 11U;
 			break;
+		}
+		error = app_status_ntc_error(&status);
+		if (error != 0U) {
+			break;
+		}
+		if (!cmd->debug_session) {
+			app_context_heartbeat_touch();
 		}
 		sm_evt.type = APP_EVT_RESUME;
 		break;
@@ -801,6 +894,13 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 		return;
 
 	case HOST_CMD_CLEAR_FAULT:
+		error = app_sensors_ntc_live_error(&status.sensors);
+		if (error != 0U) {
+			break;
+		}
+		if (!cmd->debug_session) {
+			app_context_heartbeat_touch();
+		}
 		sm_evt.type = APP_EVT_FAULT_CLEAR;
 		break;
 
@@ -815,13 +915,30 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 	}
 
 	app_context_get_status(&status);
-	next_state = treatment_sm_handle_event(status.state, &sm_evt, &status, &accepted);
+	{
+		telemetry_status_t sm_status = status;
+		bool can_pause_session = fault_resume_session ||
+					 app_state_is_session(status.state);
+
+		if ((sm_evt.type == APP_EVT_FAULT_CLEAR) && !can_pause_session) {
+			sm_status.remaining_sec = 0U;
+		}
+		next_state = treatment_sm_handle_event(status.state, &sm_evt,
+						       &sm_status, &accepted);
+	}
 	if (!accepted) {
+		if (sm_evt.type == APP_EVT_PAUSE) {
+			pending_pause_reason = SAFETY_PAUSE_NONE;
+		}
 		app_command_ack(cmd, false, HOST_ERR_STATE_REJECTED);
 		return;
 	}
 
 	if (sm_evt.type == APP_EVT_FAULT_CLEAR) {
+		fault_resume_session = false;
+		if (next_state == TREATMENT_STATE_PAUSED) {
+			pending_pause_reason = SAFETY_PAUSE_OUTLET_BLOCKED;
+		}
 		(void)fault_manager_clear();
 	}
 	if (sm_evt.type == APP_EVT_RESUME) {
@@ -829,6 +946,7 @@ static void app_handle_host_command(const host_cmd_event_t *cmd)
 	}
 	if (sm_evt.type == APP_EVT_STOP) {
 		treatment_official_started = false;
+		fault_resume_session = false;
 	}
 
 	app_command_ack(cmd, true, 0U);
@@ -850,6 +968,7 @@ static void app_debug_release(void)
 	if ((status.state == TREATMENT_STATE_PREHEATING) ||
 	    (status.state == TREATMENT_STATE_RUNNING_HOT) ||
 	    (status.state == TREATMENT_STATE_RUNNING_COLD)) {
+		pending_pause_reason = SAFETY_PAUSE_DEBUG_RELEASE;
 		app_apply_state_transition(TREATMENT_STATE_PAUSED);
 	} else if (status.state == TREATMENT_STATE_KEEP_WARM) {
 		app_apply_state_transition(TREATMENT_STATE_READY);
@@ -908,6 +1027,17 @@ static void app_handle_event(const app_event_t *evt)
 		    (fault_status.fault == evt->data.fault)) {
 			break;
 		}
+		if (app_state_is_session(fault_status.state)) {
+			fault_resume_session =
+				(evt->data.fault == FAULT_OUTLET_BLOCKED) &&
+				(fault_status.remaining_sec > 0U);
+		} else if (fault_status.state == TREATMENT_STATE_FAULT) {
+			if (evt->data.fault != FAULT_OUTLET_BLOCKED) {
+				fault_resume_session = false;
+			}
+		} else {
+			fault_resume_session = false;
+		}
 		fault_manager_raise(evt->data.fault);
 		app_context_get_status(&fault_status);
 		debug_service_event(2, evt->data.fault, &fault_status);
@@ -950,10 +1080,17 @@ static void app_handle_event(const app_event_t *evt)
 			break;
 		}
 
+		if ((evt->type == APP_EVT_PAUSE) && (evt->data.pause_reason != 0U)) {
+			pending_pause_reason = (safety_pause_reason_t)evt->data.pause_reason;
+		} else if (evt->type == APP_EVT_HEARTBEAT_TIMEOUT) {
+			pending_pause_reason = SAFETY_PAUSE_HEARTBEAT_TIMEOUT;
+		}
 		app_context_get_status(&status);
 		next = treatment_sm_handle_event(status.state, evt, &status, &accepted);
 		if (accepted) {
 			app_apply_state_transition(next);
+		} else if ((evt->type == APP_EVT_PAUSE) || (evt->type == APP_EVT_HEARTBEAT_TIMEOUT)) {
+			pending_pause_reason = SAFETY_PAUSE_NONE;
 		}
 		if (evt->type == APP_EVT_PREHEAT_READY) {
 			preheat_ready_pending = false;
@@ -1207,7 +1344,14 @@ static void app_run_safety_phase(void)
 
 		(void)app_event_submit(&evt);
 	} else if (result.pause_requested) {
-		app_submit_simple_event(APP_EVT_PAUSE);
+		app_event_t evt = {
+			.type = APP_EVT_PAUSE,
+			.data.pause_reason = (uint8_t)result.pause_reason,
+		};
+
+		if (app_event_submit(&evt) != 0) {
+			LOG_WRN("event queue full, drop APP_EVT_PAUSE");
+		}
 	} else if (result.resume_requested) {
 		app_submit_simple_event(APP_EVT_RESUME);
 	}
@@ -1228,6 +1372,8 @@ void app_runtime_start(void)
 	treatment_official_started = false;
 	preheat_ready_pending = false;
 	debug_release_hold = false;
+	fault_resume_session = false;
+	pending_pause_reason = SAFETY_PAUSE_NONE;
 
 	app_context_set_state(TREATMENT_STATE_SELF_TEST);
 	self_test_state.active = true;

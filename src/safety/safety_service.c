@@ -204,8 +204,8 @@ static fault_code_t safety_service_check_airflow(const telemetry_status_t *statu
 			safety_airflow_state.block_blank_until_ms = now_ms + APP_FAN_BLOCK_STEP_BLANK_MS;
 			safety_airflow_state.stall_pending = false;
 			safety_airflow_state.block_rpm_pending = false;
-		} else if (fan_pct < safety_airflow_state.last_fan_pct) {
-			/* 降档或降温加速回落：叶轮惯性减速需 3~4s，屏蔽堵口高转速判据防误报 */
+		} else if (fan_pct != safety_airflow_state.last_fan_pct) {
+			/* 任何升/降档或降温加速切换：叶轮惯性过渡需数秒，统一屏蔽堵口高转速判据防误报 */
 			safety_airflow_state.block_blank_until_ms = now_ms + APP_FAN_BLOCK_STEP_BLANK_MS;
 			safety_airflow_state.block_rpm_pending = false;
 		}
@@ -234,8 +234,12 @@ static fault_code_t safety_service_check_airflow(const telemetry_status_t *statu
 
 		/* 2. PA4 转速堵口检测（离心风机堵死卸荷转速飙升） */
 #if APP_FAN_BLOCK_DETECT_ENABLED
-		if ((fan_pct <= APP_FAN_BLOCK_MAX_PWM_PCT) &&
-		    ((int32_t)(now_ms - safety_airflow_state.block_blank_until_ms) >= 0)) {
+		if (status->fan_diag.boost_permille > 0U) {
+			/* 风机 PID 主动超温降温加速期间（出口超温、PWM 动态抖动）暂停转速堵口判定，退回基础档后再消隐 5s。 */
+			safety_airflow_state.block_blank_until_ms = now_ms + APP_FAN_BLOCK_STEP_BLANK_MS;
+			safety_airflow_state.block_rpm_pending = false;
+		} else if ((fan_pct <= APP_FAN_BLOCK_MAX_PWM_PCT) &&
+			   ((int32_t)(now_ms - safety_airflow_state.block_blank_until_ms) >= 0)) {
 			uint16_t thr_rpm = safety_fan_block_threshold_rpm(fan_pct);
 
 			if (fan_rpm >= thr_rpm) {
@@ -310,6 +314,9 @@ static fault_code_t safety_service_check_airflow(const telemetry_status_t *statu
 		int16_t pot_above_amb = pa5 - amb;
 		int16_t out_above_amb = pb11 - amb;
 		bool thermal_cond =
+			!status->sensors.ntc_open[BOARD_NTC_OUTLET1] &&
+			!status->sensors.ntc_open[BOARD_NTC_KETTLE] &&
+			(pb11 >= APP_THERMAL_BLOCK_MIN_OUTLET_DECI_C) &&
 			(pa5 >= APP_THERMAL_BLOCK_MIN_POT_DECI_C) &&
 			((pa5 - pb11) >= APP_THERMAL_BLOCK_MIN_DIFF_DECI_C) &&
 			((target - pb11) >= APP_THERMAL_BLOCK_MIN_ERR_DECI_C) &&
@@ -383,6 +390,7 @@ void safety_service_enter_safe_state(fault_code_t reason)
 		return;
 	}
 
+	safety_service_clear_latches();
 	heat_control_reset_posture();
 	app_context_set_fault(reason);
 }
@@ -429,6 +437,7 @@ struct safety_result safety_service_poll(void)
 		}
 		safety_service_enter_safe_state(FAULT_NONE);
 		result.pause_requested = true;
+		result.pause_reason = SAFETY_PAUSE_HEARTBEAT_TIMEOUT;
 		return result;
 	}
 	if (heartbeat_ok) {
@@ -468,6 +477,7 @@ struct safety_result safety_service_poll(void)
 			safety_cover_state.cover_pause_latched = true;
 			safety_service_enter_safe_state(FAULT_NONE);
 			result.pause_requested = true;
+			result.pause_reason = SAFETY_PAUSE_COVER_OPEN;
 			return result;
 		}
 
@@ -486,9 +496,11 @@ struct safety_result safety_service_poll(void)
 		size_t i = safety_ntcs[idx];
 		uint8_t bit = BIT(i);
 
-		if (status.sensors.ntc_open[i]) {
+		if (status.sensors.ntc_open[i] ||
+		    (status.sensors.ntc_deci_c[i] <= APP_NTC_OPEN_TEMP_DECI_C)) {
 			if ((safety_log_state.ntc_open_mask & bit) == 0U) {
-				LOG_ERR("ntc open: %u", (unsigned int)i);
+				LOG_ERR("ntc open/disconnected: ch=%u temp=%d",
+					(unsigned int)i, (int)status.sensors.ntc_deci_c[i]);
 				safety_log_state.ntc_open_mask |= bit;
 			}
 
@@ -515,6 +527,7 @@ struct safety_result safety_service_poll(void)
 		LOG_WRN("mist low water, pausing treatment");
 		safety_service_enter_safe_state(FAULT_NONE);
 		result.pause_requested = true;
+		result.pause_reason = SAFETY_PAUSE_MIST_LOW_WATER;
 		return result;
 	}
 

@@ -52,7 +52,7 @@ app.whenReady().then(() => {
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.session.setPermissionRequestHandler(
-    (_wc, _permission, callback) => callback(false),
+    (_wc, permission, callback) => callback(permission === "fullscreen"),
   );
   bridge.on("event", (name, data) => {
     if (!window.isDestroyed())

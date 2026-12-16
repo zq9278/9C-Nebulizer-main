@@ -29,6 +29,8 @@ static struct {
 	bool last_running;
 	mist_level_t last_level;
 	uint32_t last_status_poll_ms;
+	uint32_t last_start_cmd_ms;
+	bool has_start_cmd;
 	mist_board_status_t last_reported_status;
 	bool last_reported_status_valid;
 } mist_ctx;
@@ -98,6 +100,10 @@ int mist_service_set_desired(bool running, mist_level_t level)
 		ret = mist_service_queue(running ? MIST_CMD_START : MIST_CMD_STOP, NULL, 0U);
 		if (ret == 0) {
 			mist_ctx.last_running = running;
+			if (running) {
+				mist_ctx.last_start_cmd_ms = runtime_now_ms();
+				mist_ctx.has_start_cmd = true;
+			}
 		}
 	}
 
@@ -179,6 +185,28 @@ void mist_service_poll(void)
 	if (!mist_ctx.desired_running && status.online && status.running && (mist_req_count == 0U)) {
 		(void)mist_service_queue(MIST_CMD_STOP, NULL, 0U);
 		mist_service_process_tx();
+	}
+
+	/* 闭环运行兜底：期望出雾且雾化板在线无故障/未锁定，但实际意外停雾时按冷却周期自动重新拉起，防假治疗。 */
+	if (mist_ctx.desired_running && (mist_ctx.desired_level != MIST_LEVEL_UI_OFF) &&
+	    status.online && !status.running && !status.low_water && !status.safety_locked &&
+	    (status.fault_code == MIST_FAULT_NONE) && (mist_req_count == 0U) &&
+	    (!mist_ctx.has_start_cmd ||
+	     ((uint32_t)(now_ms - mist_ctx.last_start_cmd_ms) >= APP_MIST_RESTART_COOLDOWN_MS))) {
+		uint8_t payload[2];
+		uint16_t payload_len;
+
+		LOG_WRN("mist unexpected stop while desired running, re-starting level=%u",
+			(unsigned int)mist_ctx.desired_level);
+		mist_commands_level_payload((uint8_t)mist_ctx.desired_level, payload, &payload_len);
+		if ((mist_service_queue(MIST_CMD_SET_LEVEL, payload, payload_len) == 0) &&
+		    (mist_service_queue(MIST_CMD_START, NULL, 0U) == 0)) {
+			mist_ctx.last_level = mist_ctx.desired_level;
+			mist_ctx.last_running = true;
+			mist_ctx.last_start_cmd_ms = now_ms;
+			mist_ctx.has_start_cmd = true;
+			mist_service_process_tx();
+		}
 	}
 
 	/* 仅在发送队列空闲时触发周期性状态查询，避免离线时 GET_STATUS 挤爆队列阻塞 STOP。 */
